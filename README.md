@@ -9,7 +9,8 @@
   <img alt="Pre-release" src="https://img.shields.io/badge/channel-pre--release-b45309">
 </p>
 <p align="center">
-  <a href="#try-it">Try it</a> ·
+  <a href="https://github.com/Dist6/aspa/releases/download/v0.4.1/Aspa-0.4.1-windows-x64.zip"><strong>Download for Windows x64</strong></a> ·
+  <a href="https://github.com/Dist6/aspa/releases/tag/v0.4.1">Release notes</a> ·
   <a href="#hardware-support">Hardware support</a> ·
   <a href="#resource-use">Resource use</a> ·
   <a href="#build-from-source">Build from source</a>
@@ -26,7 +27,7 @@ Aspa lets you set a fan speed, draw a temperature curve, and see how your fans r
 
 ## Try it
 
-Download `Aspa-0.4.1-windows-x64.zip` from **Releases**, extract it and double-click **Start demo.cmd**. The demo simulates five fans without accessing the motherboard. You can also [build from source](#build-from-source).
+Extract the [0.4.1 pre-release ZIP](https://github.com/Dist6/aspa/releases/tag/v0.4.1) and double-click **Start demo.cmd**. The demo simulates five fans without accessing the motherboard. You can also [build from source](#build-from-source).
 
 The test package includes Aspa and its sensor helper. For physical fan control, supply the [matching hardware libraries](#optional-hardware-helper) in a `hardware` folder beside `Aspa.exe` and verify them before starting the app. The ZIP excludes third-party DLLs and drivers.
 
@@ -133,3 +134,5 @@ Include the Aspa version, Windows version, motherboard model and whether you use
 ---
 
 Created by dist6.
+
+[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev/)
