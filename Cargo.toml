@@ -3,6 +3,7 @@ name = "aspa"
 description = "Just a fan controller. Custom fan curves, cooling profiles, and temperature monitoring for Windows."
 repository = "https://github.com/Dist6/aspa"
 version = "0.4.1"
+license = "GPL-3.0-only"
 edition = "2024"
 publish = false
 

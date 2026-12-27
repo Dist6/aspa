@@ -7,6 +7,7 @@
   <img alt="Windows x64 build" src="https://img.shields.io/badge/build-Windows%20x64-0969da">
   <img alt="Rust 1.98.1" src="https://img.shields.io/badge/Rust-1.98.1-454d57">
   <img alt="Pre-release" src="https://img.shields.io/badge/channel-pre--release-b45309">
+  <a href="LICENSE"><img alt="GNU GPL version 3 only" src="https://img.shields.io/badge/license-GPLv3-287C56"></a>
 </p>
 <p align="center">
   <a href="https://github.com/Dist6/aspa/releases/download/v0.4.1/Aspa-0.4.1-windows-x64.zip"><strong>Download for Windows x64</strong></a> ·
@@ -130,6 +131,16 @@ Aspa notifies you when a newer stable version is available. You decide whether t
 ## Reporting an issue
 
 Include the Aspa version, Windows version, motherboard model and whether you used demo or live mode. Describe the expected behavior and what happened. Redact identifying information from screenshots and use only the relevant lines from the log. Never attach your settings folder or a full hardware dump.
+
+## License and contributions
+
+Copyright © 2026 Dist6. Aspa, including the Aspa 0.4.1 pre-release, is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). Aspa comes without warranty. Third-party components retain their own licenses.
+
+You can use, study, modify and redistribute Aspa, including commercially. If you distribute a modified version, mark your changes and their dates, preserve the required notices and license the covered work under GPLv3. When distributing binaries, provide the corresponding source as described in section 6 of the license.
+
+Pull requests are welcome under the same license. Describe the problem, your changes and how you tested them. For fan control changes, include simulated tests for failure and recovery.
+
+See the [name and logo policy](TRADEMARKS.md) for guidance on identifying unofficial builds.
 
 ---
 
