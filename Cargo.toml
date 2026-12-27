@@ -1,6 +1,6 @@
 [package]
 name = "aspa"
-description = "Just a fan controller. Custom fan curves, cooling profiles, and temperature monitoring for Windows."
+description = "Just a fan controller. Lightweight, open source, simple and intuitive."
 repository = "https://github.com/Dist6/aspa"
 version = "0.4.1"
 license = "GPL-3.0-only"

@@ -17,7 +17,11 @@
   <a href="#build-from-source">Build from source</a>
 </p>
 
-Aspa lets you set a fan speed, draw a temperature curve, and see how your fans respond. Save a cooling profile for the whole PC and switch between **Quiet**, **Balanced**, and **Performance**.
+I tried a bunch of fan control apps. Some were great, but most did way more than I needed.
+
+I just wanted to open one window, check my temperatures, see how fast my fans were spinning and make a quick adjustment. So I built Aspa.
+
+If you want to fine-tune your setup, you can draw a fan curve or save a cooling profile for the whole PC.
 
 <p align="center">
   <img src="docs/images/overview.png" width="32%" alt="Azure theme showing five fans, their RPM and control modes">
@@ -30,7 +34,7 @@ Aspa lets you set a fan speed, draw a temperature curve, and see how your fans r
 
 Extract the [0.4.1 pre-release ZIP](https://github.com/Dist6/aspa/releases/tag/v0.4.1) and double-click **Start demo.cmd**. The demo simulates five fans without accessing the motherboard. You can also [build from source](#build-from-source).
 
-The test package includes Aspa and its sensor helper. For physical fan control, supply the [matching hardware libraries](#optional-hardware-helper) in a `hardware` folder beside `Aspa.exe` and verify them before starting the app. The ZIP excludes third-party DLLs and drivers.
+**Before trying fan control**, [check your motherboard](HARDWARE.md). The current build can change fan speeds on one board. The ZIP includes Aspa and its sensor helper. You'll need to supply the [matching hardware libraries](#optional-hardware-helper) separately.
 
 - **Adjust one fan.** Drag its bar to preview a speed. Choose **Apply** to confirm or **Esc** to cancel.
 - **Draw a curve.** Choose a temperature source, move the four points, then select **Linear** or **Smooth**. The curve uses the same interpolation as the controller.
@@ -39,17 +43,21 @@ The test package includes Aspa and its sensor helper. For physical fan control, 
 
 ## Hardware support
 
-| Device | What Aspa can do |
+Aspa is still in development. I'm adding support one board at a time. Reading a fan's speed is the first step. Before enabling control, I also need to check that the motherboard can take over again.
+
+| Stage | Compatibility roadmap |
 | --- | --- |
-| MSI MPG B550 Gaming Plus (MS-7C56), NCT6687D | Control the CPU fan and two case fans on channels 0, 2 and 3. Automatic calibration is limited to the two case channels. |
-| NVIDIA GPUs | Read temperature, RPM and other values exposed by the driver. The driver retains control of GPU fans. |
-| Other motherboards | Display shared fan RPM if a compatible LibreHardwareMonitor WMI provider is already running. |
-| Demo mode | Simulate five fans with separate profiles. No hardware access required. |
+| **Available · 0.4.1** | Experimental control on [one MSI board](HARDWARE.md), read-only NVIDIA monitoring and shared RPM readings on other boards through LibreHardwareMonitor. |
+| **Next · 0.5.0 goal** | Detect more sensors and show which fans Aspa can monitor or control on your PC. |
+| **After that** | Enable control on additional boards as their fan headers, speed limits and recovery behavior are verified. |
+| **Exploring** | Temperature and fan monitoring for AMD and Intel GPUs. |
+
+**Want to help?** [Tell me what Aspa sees on your PC](https://github.com/Dist6/aspa/issues/new?template=hardware.md). Even “I have three fans and only two show up” helps. You can leave every fan on **System**.
 
 > [!WARNING]
 > Hardware control is experimental. Use one fan controller at a time and supervise physical tests. A running fan can stall at low speeds. Calibration does not establish the speed required to start from rest.
 
-The CPU fan floor is the higher of 60% and its starting duty. Aspa requests full speed at 70 °C and releases CPU control at 75 °C. The helper attempts to restore firmware control on exit or loss of communication. A driver or helper failure can prevent recovery.
+See [hardware support and safeguards](HARDWARE.md) for CPU limits and recovery behavior.
 
 Closing the window can leave Aspa running in the tray. Choose **System → Apply** to release one channel, **Reset all fans** to release all controlled channels, or **Quit** from the tray to exit. Check **Settings → View alerts** if readings stop.
 
