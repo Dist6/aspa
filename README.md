@@ -153,5 +153,3 @@ See the [name and logo policy](TRADEMARKS.md) for guidance on identifying unoffi
 ---
 
 Created by dist6.
-
-[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev/)
