@@ -24,9 +24,9 @@ pub fn hardware(ui: &Aspa) {
 pub(crate) fn snapshot(u: &Aspa, name: &str) {
     let frame = u.window().take_snapshot().unwrap();
     let folder = if frame.width() > 500 {
-        "previews/0.4.1/150"
+        "previews/0.4.2/gaming/150"
     } else {
-        "previews/0.4.1"
+        "previews/0.4.2/gaming"
     };
     std::fs::create_dir_all(folder).unwrap();
     let file = std::fs::File::create(format!("{folder}/aspa-{name}.png")).unwrap();
@@ -115,7 +115,7 @@ pub fn start(ui: &Aspa, inspection: Rc<RefCell<App>>) {
             "progress",
             "warning",
             "case-curve",
-            "", "", "", "",
+            "gpu-linear", "iris-curve", "", "",
             "iris",
             "monitoring",
             "hardware-demo",
@@ -138,15 +138,32 @@ pub fn start(ui: &Aspa, inspection: Rc<RefCell<App>>) {
                 a.monitor.draw(&u, &a.c, &a.profile);
             }
         }
-        if step!=24{snapshot(&u, names[step]);}
+        if !names[step].is_empty(){snapshot(&u, names[step]);}
         step += 1;
         match step {
             1 => {
+                let original = u.get_rows();
+                let mut rows: Vec<Row> = original.iter().take(3).collect();
+                for channel in 1..=2 {
+                    rows.push(Row {
+                        name: format!("GPU fan {channel}").into(),
+                        mode: "Device".into(),
+                        level: "0%".into(),
+                        rpm: "0 rpm".into(),
+                        ..Default::default()
+                    });
+                }
+                u.set_rows(model(rows));
+                snapshot(&u,"fans");
+                u.set_iris(true);
+                snapshot(&u,"iris-overview");
+                u.set_iris(false);
+                u.set_rows(original);
                 pointer(&u,56.,149.,true);
                 assert_eq!(u.get_naming(),1);
                 u.set_draft_name("Front radiator intake 01".into());
                 snapshot(&u,"rename");
-                pointer(&u,202.,149.,true);
+                pointer(&u,202.,133.,true);
                 assert_eq!(u.get_naming(),-1);
                 assert_eq!(u.get_panel(),0);
                 assert_eq!(u.get_rows().row_data(1).unwrap().name,"Front radiator intake 01");
@@ -157,6 +174,24 @@ pub fn start(ui: &Aspa, inspection: Rc<RefCell<App>>) {
                 assert_eq!(u.get_pending(),1);assert_eq!(u.get_speed(),70);
                 assert!(!u.get_dirty());
                 snapshot(&u,"inline");
+                for (key,expected) in [(slint::platform::Key::RightArrow,71),(slint::platform::Key::LeftArrow,70)]{
+                    u.window().dispatch_event(slint::platform::WindowEvent::KeyPressed{text:key.into()});
+                    u.window().dispatch_event(slint::platform::WindowEvent::KeyReleased{text:key.into()});
+                    assert_eq!(u.get_speed(),expected);
+                }
+                u.set_pinned(0);
+                u.window().dispatch_event(slint::platform::WindowEvent::KeyPressed{text:slint::platform::Key::Escape.into()});
+                u.window().dispatch_event(slint::platform::WindowEvent::KeyReleased{text:slint::platform::Key::Escape.into()});
+                assert_eq!((u.get_plot(),u.get_pending()),(-1,1));
+                pointer(&u,313.,27.,true);
+                assert_eq!(u.get_panel(),3);
+                pointer(&u,32.,28.,true);
+                assert_eq!((u.get_pending(),u.get_speed()),(1,70));
+                pointer(&u,337.,145.,true);
+                assert_eq!((u.get_panel(),u.get_mode(),u.get_speed()),(1,1,70));
+                pointer(&u,252.,375.,true);
+                assert_eq!(u.get_panel(),0);
+                pointer(&u,250.,178.,true);
                 pointer(&u,245.,490.,true);
                 assert_eq!(u.get_pending(),-1);
                 pointer(&u,337.,145.,true);
@@ -196,6 +231,20 @@ pub fn start(ui: &Aspa, inspection: Rc<RefCell<App>>) {
                 u.invoke_edit(1);
                 assert_eq!(u.get_speed(), 56);
                 u.invoke_plan(0,0);
+                snapshot(&u,"profiles-gaming");
+                u.invoke_plan(1,3);
+                assert_eq!(u.get_plan_title(),"Gaming");
+                snapshot(&u,"gaming-review");
+                u.invoke_plan(0,0);
+                pointer(&u,315.,85.,true);
+                assert_eq!(u.get_panel(),17);
+                u.set_plan_name("Workday".into());
+                u.invoke_plan(5,0);
+                assert_eq!(u.get_panel(),15);
+                assert_eq!(u.get_applied_name(),"Workday");
+                assert!(!u.get_dirty());
+                u.invoke_plan(0,0);
+                snapshot(&u,"saved-current");
                 u.invoke_plan(1,1);
                 snapshot(&u,"plan-demo");
                 u.invoke_plan(2,2);
@@ -208,7 +257,15 @@ pub fn start(ui: &Aspa, inspection: Rc<RefCell<App>>) {
                 u.invoke_plan(3,0);
                 u.set_panel(2);
             }
-            4 => u.set_panel(3),
+            4 => {
+                // Show the tray settings in the simulated window without
+                // registering a real second tray icon.
+                let mut app = inspection.borrow_mut();
+                app.tray = true;
+                app.sync(&u);
+                app.tray = false;
+                u.set_panel(3);
+            }
             5 => {
                 u.invoke_action(11, "Test profile".into());
                 assert_eq!(u.get_active(), 4);
@@ -266,6 +323,17 @@ pub fn start(ui: &Aspa, inspection: Rc<RefCell<App>>) {
                 u.set_trial_duty(30);
             }
             11 => {
+                u.set_restored_mode("System control restored".into());
+                for (name,stage,stable,floor) in [
+                    ("minimum",7,30,35), ("all-steps",6,20,25), ("no-stable",7,0,40)
+                ] {
+                    let (title,body)=monitor::calibration_result(stage,stable,floor);
+                    u.set_stage(stage);
+                    u.set_result_title(title.into());
+                    u.set_result(body.into());
+                    snapshot(&u,name);
+                }
+                u.set_stage(3);
                 inspection.borrow_mut().monitor.calibrating = Some(1);
                 u.invoke_action(31, "".into());
                 assert!(inspection.borrow().monitor.calibrating.is_none());
@@ -281,6 +349,35 @@ pub fn start(ui: &Aspa, inspection: Rc<RefCell<App>>) {
                 u.set_curved(true);
             }
             13 => {
+                // Verify every secondary control without applying the preview.
+                let original=u.get_sensor();
+                assert_eq!(original,0);
+                pointer(&u,87.,134.,true);
+                assert!(u.get_source_open());
+                snapshot(&u,"source-menu");
+                pointer(&u,84.,221.,true);
+                assert_eq!(u.get_sensor(),1);
+                assert!(!u.get_source_open());
+                pointer(&u,367.,134.,true);
+                assert!(!u.get_curved());
+                pointer(&u,400.,160.,false);
+            }
+            14 => {
+                pointer(&u,367.,134.,true);
+                assert!(u.get_curved());
+                pointer(&u,87.,134.,true);
+                u.window().dispatch_event(slint::platform::WindowEvent::KeyPressed{text:slint::platform::Key::Escape.into()});
+                u.window().dispatch_event(slint::platform::WindowEvent::KeyReleased{text:slint::platform::Key::Escape.into()});
+                assert!(!u.get_source_open());
+                assert_eq!(u.get_panel(),1);
+                pointer(&u,365.,41.,true);
+                assert!(u.get_comparing());
+                u.set_comparing(false);
+                pointer(&u, 400., 160., false);
+                u.set_iris(true);
+            }
+            15 => {
+                u.set_sensor(0);
                 u.set_demo(true);
                 u.set_panel(0);
                 step=17;

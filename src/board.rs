@@ -134,6 +134,19 @@ fn rpm_jump(a: Reading, b: Reading, i: usize) -> bool {
 }
 // Only transport interruptions are eligible for recovery. Host safety
 // warnings and a closed pipe always require a new explicit Apply.
+pub(crate) fn recovery_fault(v: Reading, channels: [bool; 3]) -> Option<&'static str> {
+    if !(1..75).contains(&v[0]) {
+        Some("Recovery stopped. Check CPU temperature before applying again.")
+    } else if (0..3).any(|i| v[1 + 2 * i] < 250 || !(1..=100).contains(&v[2 + 2 * i])) {
+        Some("Recovery stopped. Check fan RPM and speed readings before applying again.")
+    } else if (0..3).any(|i| channels[i] && v[7 + i] == 2) {
+        Some(
+            "Another manual setting was detected. Check for other controllers before applying again.",
+        )
+    } else {
+        None
+    }
+}
 #[derive(Default)]
 pub(crate) struct Recovery {
     pub started: Option<Instant>,
@@ -141,18 +154,23 @@ pub(crate) struct Recovery {
     previous: Option<Instant>,
 }
 impl Recovery {
+    pub fn progress(&self, now: Instant) -> u8 {
+        if self
+            .previous
+            .is_some_and(|p| now.saturating_duration_since(p) <= Duration::from_millis(1200))
+        {
+            self.good
+        } else {
+            0
+        }
+    }
     pub fn delay(&mut self, now: Instant) {
         self.started.get_or_insert(now);
         self.good = 0;
         self.previous = None;
     }
     pub fn ready(&mut self, now: Instant, v: Reading, channels: [bool; 3]) -> bool {
-        if self
-            .previous
-            .is_some_and(|prev| now.duration_since(prev) > Duration::from_millis(1200))
-        {
-            self.good = 0;
-        }
+        self.good = self.progress(now);
         self.previous = Some(now);
         let valid = (1..70).contains(&v[0])
             && v[12] == 0
@@ -161,7 +179,7 @@ impl Recovery {
                     && (1..=100).contains(&v[2 + i * 2])
                     && (!channels[i] || v[7 + i] == 0)
             });
-        self.good = if valid { self.good + 1 } else { 0 };
+        self.good = if valid { (self.good + 1).min(4) } else { 0 };
         self.good >= 4
     }
 }
@@ -180,6 +198,12 @@ pub struct Board {
     pub startup: &'static str,
 }
 impl Board {
+    pub fn sample_age_ms(&self) -> u128 {
+        self.last.elapsed().as_millis()
+    }
+    pub fn timely(&self) -> bool {
+        self.fresh && !self.reset && self.last.elapsed() < Duration::from_millis(1500)
+    }
     pub fn ready_for_plan(&self) -> bool {
         !self.failed
             && !self.reset
@@ -220,6 +244,12 @@ impl Board {
                 Ok(Event::Sample(v, received)) => {
                     self.awaiting_first = false;
                     if let Some(old) = self.reading {
+                        // Targets were computed before draining the response queue.
+                        // Don't take over a new external setting seen in this reply.
+                        if (0..3).any(|i| targets[i] > 0 && old[7 + i] != 2 && v[7 + i] == 2) {
+                            self.transient = false;
+                            self.warn("Another manual setting was detected. Check for other controllers before applying again.".into());
+                        }
                         let dt = received.saturating_duration_since(self.last);
                         for (i, channel) in [0, 2, 3].into_iter().enumerate() {
                             if dt <= Duration::from_secs(3)
@@ -422,7 +452,12 @@ fn exchange<T: std::io::Read + Write>(
         if pipe.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
             return Err("Sensor host closed the pipe".into());
         }
-        let event = decode(&line);
+        let mut event = decode(&line);
+        // A reply received just now may have spent seconds in a sensor call.
+        // Bound its age by the start of the request, including time queued in the UI.
+        if let (Some(sent), Event::Sample(_, stamp)) = (request_time, &mut event) {
+            *stamp = sent;
+        }
         if let Some(sent) = request_time
             && sent.elapsed() >= Duration::from_millis(750)
             && last_slow.is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
@@ -544,8 +579,160 @@ pub fn check_session(ui: &crate::Aspa) {
         }
         assert_eq!(ui.get_issue(), "");
         assert!(app.monitor.physical.iter().all(|f| f.mode == 0));
+        let original = app.monitor.physical.clone();
+        // Reproduce an applied front intake at 40%, firmware at 60%, with
+        // repeated slow replies spanning both former expiry windows.
+        let mut firmware = good;
+        firmware[5] = 1832;
+        firmware[6] = 60;
+        let start = Instant::now();
+        let step = |app: &mut crate::App, ms, event, expected| {
+            out.send(event).unwrap();
+            app.monitor.poll_at(ui, start + Duration::from_millis(ms));
+            assert_eq!(
+                rx.try_recv().unwrap().1,
+                expected,
+                "unexpected command at {ms} ms"
+            );
+        };
+        let fresh = || Event::Sample(firmware, Instant::now());
+        let delay = || Event::Delay("Control paused after timeout".into());
+        let read = [-1; 3];
+        let target = [-1, -1, 40];
+        app.edit(ui, 2);
+        ui.set_mode(1);
+        ui.set_speed(40);
+        app.apply(ui);
+        let remembered = app.c.last_ms7c56.clone();
+        step(&mut app, 0, fresh(), target);
+        step(&mut app, 500, delay(), read);
+        app.sync(ui);
+        assert_eq!(ui.get_rows().row_data(2).unwrap().level, "—");
+        for n in 1..=70 {
+            step(&mut app, n * 2000, fresh(), read);
+            assert_eq!(ui.get_recovery_progress(), 1);
+            assert_eq!(app.monitor.physical[2].mode, 1);
+            if n % 5 == 0 {
+                step(&mut app, n * 2000 + 500, delay(), read);
+            }
+        }
+        for n in 1..=3 {
+            step(&mut app, 141000 + n * 500, fresh(), read);
+        }
+        step(
+            &mut app,
+            143000,
+            Event::Sample(firmware, Instant::now() - Duration::from_millis(1595)),
+            read,
+        );
+        assert_eq!(ui.get_recovery_progress(), 0);
+        for n in 1..=4 {
+            step(&mut app, 143000 + n * 500, fresh(), read);
+            if n == 2 {
+                app.sync(ui);
+                let front = ui.get_rows().row_data(2).unwrap();
+                assert_eq!(front.mode, "Paused");
+                assert_eq!((front.target, front.pct), (40, 60));
+                crate::preview::snapshot(ui, "paused-target");
+                app.edit(ui, 2);
+                assert_eq!(ui.get_panel(), 22);
+                crate::preview::snapshot(ui, "paused-details");
+                ui.set_panel(0);
+            }
+        }
+        step(&mut app, 145500, fresh(), target);
+        assert_eq!(app.c.last_ms7c56, remembered);
+        assert!(!app.monitor.recovering());
+        step(&mut app, 146000, delay(), read);
+        ui.set_panel(22);
+        app.action(ui, 34, "");
+        for n in 1..=8 {
+            step(&mut app, 146000 + n * 500, fresh(), read);
+        }
+        assert_eq!(app.c.last_ms7c56, remembered);
+        assert!(!app.monitor.recovering());
+        // Ownership can change between the fourth report and the next poll.
+        app.monitor.physical = remembered.clone().unwrap();
+        step(&mut app, 151000, delay(), read);
+        for n in 1..=4 {
+            step(&mut app, 151000 + n * 500, fresh(), read);
+        }
+        let mut taken = firmware;
+        taken[9] = 2;
+        step(&mut app, 153500, Event::Sample(taken, Instant::now()), read);
+        for n in 1..=5 {
+            step(&mut app, 153500 + n * 500, fresh(), read);
+        }
+        assert!(ui.get_issue().contains("Another manual"));
+        assert_eq!(app.c.last_ms7c56, remembered);
+        ui.set_issue("".into());
+        app.monitor.physical = original.clone();
+        app.monitor.board.as_mut().unwrap().reading = Some(good);
+        app.sync(ui);
+        let mut saved = original.clone();
+        saved[0].mode = 2;
+        saved[2].mode = 1;
+        saved[2].manual = 40;
+        app.c.last_ms7c56 = Some(saved.clone());
+        app.show_restore(ui);
+        assert_eq!(ui.get_panel(), 23);
+        crate::preview::snapshot(ui, "restore");
+        ui.set_panel(0);
+        app.plan(ui, 10, 0);
+        assert_eq!(app.monitor.physical, original);
+        app.plan(ui, 0, 0);
+        app.plan(ui, 9, 0);
+        assert_eq!(ui.get_panel(), 23);
+        let board = app.monitor.board.as_mut().unwrap();
+        board.last = Instant::now();
+        board.reading.as_mut().unwrap()[5] = 0;
+        app.plan(ui, 10, 0);
+        assert_eq!(app.monitor.physical, original);
+        assert!(rx.try_recv().is_err());
+        ui.set_tip("".into());
+        app.monitor.board.as_mut().unwrap().reading = Some(good);
+        app.plan(ui, 10, 0);
+        assert_eq!(app.monitor.physical, saved);
+        app.monitor.physical = original;
+        app.monitor.sent = [None; 3];
+        app.c.last_ms7c56 = None;
+        app.sync(ui);
         app.plan(ui, 0, 0);
         crate::preview::snapshot(ui, "profile-fans");
+        ui.set_panel(0);
+        app.monitor.board.as_mut().unwrap().last = Instant::now();
+        app.tray_profile(ui, 3);
+        assert_eq!(ui.get_panel(), 16);
+        assert_eq!(ui.get_plan_title(), "Gaming");
+        assert!(ui.get_plan_needs_gpu());
+        assert!(app.monitor.physical.iter().all(|f| f.mode == 0));
+        assert!(rx.try_recv().is_err());
+        crate::preview::snapshot(ui, "gaming-no-gpu");
+        // Losing or recovering the GPU reading while the review stays open
+        // must change availability, never issue a command.
+        let previous_traces = ui.get_traces();
+        ui.set_traces(crate::model(vec![
+            crate::Trace {
+                degrees: 48,
+                value: "48°C".into(),
+                ..Default::default()
+            },
+            crate::Trace {
+                degrees: 43,
+                value: "43°C".into(),
+                ..Default::default()
+            },
+        ]));
+        assert!(!ui.get_plan_needs_gpu());
+        crate::preview::snapshot(ui, "gaming");
+        ui.set_traces(previous_traces);
+        assert!(ui.get_plan_needs_gpu());
+        assert!(rx.try_recv().is_err());
+        app.plan(ui, 6, 0);
+        assert!(app.monitor.physical.iter().all(|f| f.mode == 0));
+        assert!(rx.try_recv().is_err());
+        ui.set_tip("".into());
+        app.plan(ui, 0, 0);
         app.plan(ui, 1, 1);
         crate::preview::snapshot(ui, "profile-review");
         app.plan(ui, 2, 1);
@@ -559,7 +746,7 @@ pub fn check_session(ui: &crate::Aspa) {
         ui.set_plan_name("Evening".into());
         app.plan(ui, 5, 0);
         assert!(!ui.get_plan_dirty());
-        assert_eq!(app.c.banks[0].len(), 4);
+        assert_eq!(app.c.banks[0].len(), 5);
         assert!(app.monitor.physical.iter().all(|f| f.mode == 0));
         app.monitor.board.as_mut().unwrap().last = Instant::now();
         app.plan(ui, 6, 0);
@@ -567,6 +754,26 @@ pub fn check_session(ui: &crate::Aspa) {
         assert_eq!(app.monitor.physical[0].mode, 2);
         assert_eq!(app.monitor.physical[2].mode, 2);
         assert!(rx.try_recv().is_err());
+        // Saving a named copy of the active setup must not issue commands.
+        let active = app.monitor.physical.clone();
+        app.plan(ui, 0, 0);
+        app.monitor.board.as_mut().unwrap().last = Instant::now();
+        app.plan(ui, 11, 0);
+        assert_eq!(ui.get_panel(), 17);
+        ui.set_plan_name("Quiet".into());
+        app.plan(ui, 5, 0);
+        assert!(!ui.get_tip().is_empty());
+        assert_eq!(app.c.banks[0].len(), 5);
+        ui.set_tip("".into());
+        ui.set_plan_name("Streaming".into());
+        app.plan(ui, 5, 0);
+        assert_eq!(app.c.banks[0][5].fans, active);
+        assert_eq!(ui.get_applied_name(), "Streaming");
+        assert_eq!(app.monitor.physical, active);
+        assert!(rx.try_recv().is_err());
+        app.plan(ui, 0, 0);
+        crate::preview::snapshot(ui, "custom-profiles");
+        ui.set_panel(0);
         app.action(ui, 29, "");
         assert_ne!(ui.get_panel(), 6);
         ui.set_panel(8);
@@ -574,6 +781,9 @@ pub fn check_session(ui: &crate::Aspa) {
         ui.set_panel(3);
         ui.set_page(2);
         crate::preview::snapshot(ui, "hardware-ready");
+        ui.set_panel(24);
+        ui.set_diagnostics(app.monitor.diagnostics().into());
+        crate::preview::snapshot(ui, "diagnostics");
         ui.set_page(0);
         ui.set_panel(20);
         crate::preview::snapshot(ui, "updates");
@@ -599,6 +809,7 @@ pub fn check_session(ui: &crate::Aspa) {
         assert_eq!(ui.get_speed(), 53);
         assert_eq!(app.monitor.physical[1].mode, 0);
         app.apply(ui);
+        assert_eq!(app.c.last_ms7c56.as_ref().unwrap()[1].manual, 53);
         for _ in 0..3 {
             app.sync(ui);
             let row = ui.get_rows().row_data(1).unwrap();
@@ -683,6 +894,12 @@ pub fn check_session(ui: &crate::Aspa) {
         poll(Event::Sample(good, Instant::now()), [-1; 3]);
     }
     assert!(ui.get_issue().contains("No RPM"));
+    ui.set_fan_alert(monitor.fan_alert());
+    assert!(ui.get_fan_alert());
+    ui.set_panel(22);
+    crate::preview::snapshot(ui, "fan-alert");
+    ui.set_panel(0);
+    ui.set_fan_alert(false);
 }
 #[cfg(test)]
 mod tests {
@@ -782,6 +999,16 @@ mod tests {
                 decode(&format!("WARN {reason}")),
                 Event::Paused(_)
             ));
+        }
+    }
+    #[test]
+    fn recovery_rejects_unsafe_signals_and_external_control() {
+        let base = [57, 1156, 64, 941, 60, 1832, 60, 0, 0, 0, 40, 40, 0, 0];
+        assert!(recovery_fault(base, [false, false, true]).is_none());
+        for (idx, value) in [(0, 75), (0, -1), (5, 0), (3, 200), (6, 0), (9, 2)] {
+            let mut v = base;
+            v[idx] = value;
+            assert!(recovery_fault(v, [false, false, true]).is_some());
         }
     }
     #[test]

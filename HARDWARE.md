@@ -1,6 +1,6 @@
 # Hardware support
 
-## Aspa 0.4.1 · Windows x64
+## Aspa 0.4.2 · Windows x64
 
 | Hardware | Readings | Speed control |
 | --- | --- | --- |
@@ -18,6 +18,10 @@ Check the [helper requirements and library verification steps](README.md#optiona
 The CPU fan floor is the higher of 60% and its starting duty. Aspa requests full speed at 70 °C and releases CPU control at 75 °C. The helper attempts to restore firmware control on exit or loss of communication. A driver or helper failure can prevent recovery.
 
 Supervise physical tests. Choose **System → Apply** to return one fan to the motherboard or **Reset all fans** to release all channels. Check the RPM readings afterward. Closing the window can leave Aspa in the tray.
+
+If a fan reports very low or missing RPM, open **Settings → View alerts** to see which fan needs attention. Check that it is spinning before applying settings again. **Settings → Hardware → Sensor diagnostics** shows the most recent readings and which controller owns each channel.
+
+When you restart Aspa, you can review your last applied settings before restoring them. If a profile needs GPU temperature and that reading is missing, wait for it to return or edit the affected case fans to use CPU temperature.
 
 ## Help add a board
 

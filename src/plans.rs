@@ -34,6 +34,33 @@ fn defaults(demo: bool) -> Vec<Plan> {
         })
         .collect()
 }
+// A starter copy, not a fourth reserved slot. It can be edited or deleted
+// just like any custom profile. Existing banks keep their names and indices.
+fn gaming(demo: bool) -> Plan {
+    let mut plan = defaults(demo).remove(1);
+    plan.name = "Gaming".into();
+    for fan in &mut plan.fans[1..] {
+        fan.gpu = true;
+        fan.points = [40, 55, 85, 100];
+    }
+    plan
+}
+fn seed_profiles(c: &mut Config, demo: bool) {
+    let slot = demo as usize;
+    let bank = &mut c.banks[slot];
+    if bank.is_empty() {
+        *bank = defaults(demo);
+    }
+    if !c.gaming_seeded[slot] {
+        if !bank
+            .iter()
+            .any(|p| p.name.trim().eq_ignore_ascii_case("Gaming"))
+        {
+            bank.push(gaming(demo));
+        }
+        c.gaming_seeded[slot] = true;
+    }
+}
 pub fn valid_bank(bank: &[Plan], demo: bool) -> bool {
     bank.is_empty()
         || bank.len() >= 3
@@ -68,24 +95,170 @@ fn details(f: &Fan) -> String {
         _ => "System".into(),
     }
 }
+fn summary(fans: &[Fan]) -> String {
+    let mut counts = [0; 3];
+    for f in fans {
+        counts[f.mode as usize] += 1;
+    }
+    let mut parts = Vec::with_capacity(3);
+    if counts[0] > 0 {
+        parts.push(format!("{} system", counts[0]));
+    }
+    if counts[1] > 0 {
+        parts.push(format!("{} manual", counts[1]));
+    }
+    if counts[2] > 0 {
+        parts.push(format!(
+            "{} curve{}",
+            counts[2],
+            if counts[2] == 1 { "" } else { "s" }
+        ));
+    }
+    parts.join("  ·  ")
+}
+// Compare only properties used by the selected control mode. An old manual
+// value cannot make an otherwise identical curve look like a different plan.
+fn same_controls(a: &[Fan], b: &[Fan]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.mode == b.mode
+                && match a.mode {
+                    0 => true,
+                    1 => a.manual == b.manual,
+                    2 => a.gpu == b.gpu && a.points == b.points && a.curved == b.curved,
+                    _ => false,
+                }
+        })
+}
+
 impl App {
+    pub fn prepare_profiles(&mut self) {
+        if self.monitor.demo || self.monitor.board.is_some() {
+            seed_profiles(&mut self.c, self.monitor.demo);
+        }
+    }
+    // The tray is a shortcut to the same review screen as Profiles. In
+    // particular it must never use the legacy demo selector in a live session.
+    pub fn tray_profile(&mut self, u: &Aspa, index: usize) {
+        if !matches!(u.get_panel(), 0 | 3 | 9 | 15 | 20)
+            || u.get_pending() >= 0
+            || u.get_naming() >= 0
+            || u.get_library()
+            || u.get_planning()
+            || u.get_comparing()
+            || !u.get_tip().is_empty()
+            || !u.get_loading().is_empty()
+        {
+            return;
+        }
+        if self.monitor.demo {
+            if index == windows::MORE_PROFILES {
+                u.set_panel(2);
+            } else {
+                self.choose(u, index);
+            }
+            return;
+        }
+        if !u.get_connected()
+            || self.monitor.calibrating.is_some()
+            || !self.monitor.can_apply_plan()
+        {
+            notice(u, "Wait for steady fan readings before choosing a profile.");
+            return;
+        }
+        if index != windows::MORE_PROFILES && index >= self.c.banks[0].len() {
+            return;
+        }
+        u.set_pinned(-1);
+        u.set_hovered(-1);
+        self.plan(u, 0, 0);
+        if index != windows::MORE_PROFILES {
+            self.plan(u, 1, index as i32);
+        }
+    }
+    pub fn remember_fans(&mut self, u: &Aspa) {
+        self.offer_restore = false;
+        let mut fans = self.monitor.physical.clone();
+        // An explicit release of a pre-existing manual channel is a one-shot
+        // command. Never persist it or replay it on a later launch.
+        for fan in &mut fans {
+            if fan.mode < 0 {
+                fan.mode = 0;
+            }
+        }
+        let saved = fans.iter().any(|f| f.mode > 0).then_some(fans);
+        if self.c.last_ms7c56 != saved {
+            self.c.last_ms7c56 = saved;
+            self.persist(u);
+        }
+    }
+    pub fn show_restore(&mut self, u: &Aspa) {
+        self.offer_restore = false;
+        if self.monitor.demo || self.monitor.read_board().is_none() {
+            return;
+        }
+        let Some(saved) = &self.c.last_ms7c56 else {
+            return;
+        };
+        u.set_plan_details(model(saved.iter().map(|f| details(f).into()).collect()));
+        u.set_panel(23);
+    }
     pub fn sync_plan(&self, u: &Aspa) {
+        u.set_has_last(
+            !self.monitor.demo
+                && self.c.last_ms7c56.is_some()
+                && self.monitor.physical.iter().all(|f| f.mode == 0),
+        );
         let bank = &self.c.banks[self.monitor.demo as usize];
+        if self.tray {
+            if self.monitor.demo {
+                windows::profiles(true, self.c.profiles.iter().map(|p| p.name.as_str()));
+            } else if self.monitor.board.is_some() {
+                windows::profiles(false, bank.iter().map(|p| p.name.as_str()));
+            } else {
+                windows::profiles(false, std::iter::empty());
+            }
+        }
         u.set_plan_names(model(bank.iter().map(|p| p.name.as_str().into()).collect()));
         let current: &[Fan] = if self.monitor.demo {
             &self.profile.fans
         } else {
             &self.monitor.physical
         };
-        u.set_applied_name(
+        let preferred = u.get_applied_name();
+        let mut matching = bank.iter().filter(|p| same_controls(&p.fans, current));
+        let chosen = matching
+            .clone()
+            .find(|p| preferred == p.name.as_str())
+            .or_else(|| matching.next());
+        u.set_applied_name(chosen.map_or("", |p| &p.name).into());
+    }
+    fn show_profiles(&self, u: &Aspa) {
+        self.sync_plan(u);
+        let bank = &self.c.banks[self.monitor.demo as usize];
+        let base = defaults(self.monitor.demo);
+        let descriptions = ["Less fan noise", "Everyday use", "Extra cooling under load"];
+        u.set_plan_summaries(model(
             bank.iter()
-                .find(|p| p.fans == current)
-                .map_or("", |p| &p.name)
-                .into(),
-        );
+                .enumerate()
+                .map(|(i, p)| {
+                    if base.get(i).is_some_and(|b| same_controls(&p.fans, &b.fans)) {
+                        descriptions[i].into()
+                    } else if p.name == "Gaming"
+                        && same_controls(&p.fans, &gaming(self.monitor.demo).fans)
+                    {
+                        "Case fans follow GPU temperature".into()
+                    } else {
+                        summary(&p.fans).into()
+                    }
+                })
+                .collect(),
+        ));
+        u.set_panel(15);
     }
     fn show_plan(&self, u: &Aspa) {
         if let Some(p) = &self.draft {
+            u.set_plan_uses_gpu(!self.monitor.demo && p.fans.iter().any(|f| f.mode == 2 && f.gpu));
             u.set_plan_title(p.name.as_str().into());
             u.set_plan_details(model(p.fans.iter().map(|f| details(f).into()).collect()));
             u.set_plan_dirty(
@@ -101,7 +274,8 @@ impl App {
         };
         let bank = &mut self.c.banks[self.monitor.demo as usize];
         let index = u.get_plan_index() as usize;
-        if index >= bank.len() {
+        let saving_current = copy && u.get_plan_index() == -1;
+        if index >= bank.len() && !saving_current {
             return false;
         }
         if copy {
@@ -135,6 +309,12 @@ impl App {
         if copy {
             u.set_plan_index(self.c.banks[self.monitor.demo as usize].len() as i32 - 1);
         }
+        if saving_current {
+            u.set_applied_name(draft.name.as_str().into());
+            self.draft = None;
+            self.show_profiles(u);
+            return true;
+        }
         self.draft = Some(draft);
         self.sync_plan(u);
         self.show_plan(u);
@@ -149,18 +329,47 @@ impl App {
         {
             return;
         }
+        if op == 9 && !demo && u.get_panel() == 15 {
+            self.show_restore(u);
+            return;
+        }
+        if op == 0 {
+            self.prepare_profiles();
+        }
         let bank = &mut self.c.banks[demo as usize];
         let i = n as usize;
         match op {
             0 => {
-                if bank.is_empty() {
-                    *bank = defaults(demo);
-                }
                 self.draft = None;
                 u.set_planning(false);
                 u.set_pending(-1);
-                self.sync_plan(u);
-                u.set_panel(15);
+                self.show_profiles(u);
+            }
+            11 if u.get_panel() == 15 => {
+                // Capture settings, never the live RPM/duty or someone else's
+                // manual channels. Saving a snapshot never enters the poll loop.
+                let fans = if demo {
+                    self.profile.fans.to_vec()
+                } else {
+                    if !self.monitor.can_apply_plan()
+                        || self.monitor.physical.iter().any(|f| f.mode < 0)
+                        || self
+                            .monitor
+                            .read_board()
+                            .is_none_or(|v| v[12] != 0 || v[7..10].contains(&2))
+                    {
+                        u.set_tip("Wait for stable readings. Only fans controlled by Aspa or the motherboard can be saved.".into());
+                        return;
+                    }
+                    self.monitor.physical.to_vec()
+                };
+                self.draft = Some(Plan {
+                    name: String::new(),
+                    fans,
+                });
+                u.set_plan_index(-1);
+                u.set_plan_name("".into());
+                u.set_panel(17);
             }
             1 if u.get_panel() == 15 => {
                 let Some(p) = bank.get(i) else { return };
@@ -208,8 +417,23 @@ impl App {
             5 if u.get_panel() == 17 => {
                 self.save_plan(u, true);
             }
-            6 | 7 if (op == 6 && u.get_panel() == 16) || (op == 7 && u.get_panel() == 18) => {
-                let Some(p) = self.draft.clone() else { return };
+            6 | 7 | 10
+                if (op == 6 && u.get_panel() == 16)
+                    || (op == 7 && u.get_panel() == 18)
+                    || (op == 10 && !demo && u.get_panel() == 23) =>
+            {
+                let p = if op == 10 {
+                    let Some(fans) = &self.c.last_ms7c56 else {
+                        return;
+                    };
+                    Plan {
+                        name: String::new(),
+                        fans: fans.to_vec(),
+                    }
+                } else {
+                    let Some(p) = self.draft.clone() else { return };
+                    p
+                };
                 if !demo {
                     let Some(v) = self.monitor.read_board() else {
                         return;
@@ -218,6 +442,16 @@ impl App {
                         u.set_tip(
                             "Wait for healthy sensor readings before applying a profile.".into(),
                         );
+                        return;
+                    }
+                    if op == 10
+                        && (v[7..10].iter().any(|&mode| mode != 0)
+                            || self.monitor.physical.iter().any(|f| f.mode != 0)
+                            || v[0] >= 70
+                            || (0..3)
+                                .any(|j| v[1 + j * 2] < 250 || !(1..=100).contains(&v[2 + j * 2])))
+                    {
+                        u.set_tip("Restore needs stable readings and all three fans in System mode. Check fan speeds first.".into());
                         return;
                     }
                     let mut low = false;
@@ -229,7 +463,12 @@ impl App {
                             _ => 100,
                         };
                         if duty < min {
-                            u.set_tip(format!("Fan {} needs at least {min}%. Edit this fan or calibrate it first.",j+1).into());
+                            let name = u
+                                .get_rows()
+                                .row_data(j)
+                                .map(|r| r.name.to_string())
+                                .unwrap_or_else(|| format!("Fan {}", j + 1));
+                            u.set_tip(format!("{name} needs at least {min}%. Edit this fan or calibrate it first.").into());
                             return;
                         }
                         if f.mode == 2
@@ -249,14 +488,19 @@ impl App {
                         }
                         low |= duty < 40;
                     }
+                    if low && op == 10 {
+                        u.set_tip("These settings use speeds below 40%. Review and apply those speeds individually after calibration.".into());
+                        return;
+                    }
                     if low && op != 7 {
                         u.set_panel(18);
                         return;
                     }
                 }
-                if u.get_plan_dirty() && !self.save_plan(u, false) {
+                if op != 10 && u.get_plan_dirty() && !self.save_plan(u, false) {
                     return;
                 }
+                u.set_applied_name(p.name.as_str().into());
                 if demo {
                     self.profile.fans.clone_from_slice(&p.fans);
                 } else if let Some(v) = self.monitor.read_board() {
@@ -267,6 +511,7 @@ impl App {
                         }
                         self.monitor.sent[j] = (f.mode == 1).then(Instant::now);
                     }
+                    self.remember_fans(u);
                 }
                 u.set_panel(0);
                 self.draft = None;
@@ -306,6 +551,70 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gaming_seed_is_safe_independent_and_deletable() {
+        let mut c = Config::default();
+        for demo in [false, true] {
+            let slot = demo as usize;
+            seed_profiles(&mut c, demo);
+            assert!(valid_bank(&c.banks[slot], demo));
+            assert_eq!(c.banks[slot].len(), 4);
+            let p = c.banks[slot].pop().unwrap();
+            assert_eq!(p.name, "Gaming");
+            assert!(!p.fans[0].gpu);
+            assert!(
+                p.fans[1..]
+                    .iter()
+                    .all(|f| f.gpu && f.mode == 2 && f.points[0] >= 40)
+            );
+            let mut loaded: Config =
+                serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+            seed_profiles(&mut loaded, demo);
+            assert!(loaded.banks[slot] == defaults(demo));
+        }
+    }
+    #[test]
+    fn migration_keeps_custom_gaming_and_old_order() {
+        let mut c = Config::default();
+        let mut custom = defaults(false).remove(0);
+        custom.name = "GAMING".into();
+        c.banks[0] = defaults(false);
+        c.banks[0][0].fans[1].manual = 61;
+        c.banks[0].push(custom);
+        let mut json = serde_json::to_value(&c).unwrap();
+        json.as_object_mut().unwrap().remove("gaming_seeded");
+        let mut old: Config = serde_json::from_value(json).unwrap();
+        seed_profiles(&mut old, false);
+        assert!(old.banks == c.banks);
+        assert_eq!(old.gaming_seeded, [true, false]);
+    }
+    #[test]
+    fn custom_profile_summary_counts_actual_modes() {
+        let mut p = defaults(false).remove(0);
+        assert_eq!(summary(&p.fans), "3 curves");
+        p.fans[1].mode = 1;
+        p.fans[2].mode = 0;
+        assert_eq!(summary(&p.fans), "1 system  ·  1 manual  ·  1 curve");
+    }
+    #[test]
+    fn matching_ignores_inactive_settings_only() {
+        let a = defaults(false).remove(0).fans;
+        let mut b = a.clone();
+        b[1].manual += 1;
+        assert!(same_controls(&a, &b));
+        b[1].gpu = true;
+        assert!(!same_controls(&a, &b));
+        b[1].mode = 1;
+        let mut manual = b.clone();
+        manual[1].curved = false;
+        assert!(same_controls(&manual, &b));
+        manual[1].manual += 1;
+        assert!(!same_controls(&manual, &b));
+        manual[1].mode = 0;
+        b[1].mode = 0;
+        assert!(same_controls(&manual, &b));
+        assert!(!same_controls(&manual, &b[..2]));
+    }
     #[test]
     fn banks_are_separate_and_safe() {
         let mut b = defaults(false);

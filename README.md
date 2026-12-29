@@ -3,15 +3,15 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.4.1" src="https://img.shields.io/badge/version-0.4.1-0969da">
+  <img alt="Version 0.4.2" src="https://img.shields.io/badge/version-0.4.2-0969da">
   <img alt="Windows x64 build" src="https://img.shields.io/badge/build-Windows%20x64-0969da">
   <img alt="Rust 1.98.1" src="https://img.shields.io/badge/Rust-1.98.1-454d57">
   <img alt="Pre-release" src="https://img.shields.io/badge/channel-pre--release-b45309">
   <a href="LICENSE"><img alt="GNU GPL version 3 only" src="https://img.shields.io/badge/license-GPLv3-287C56"></a>
 </p>
 <p align="center">
-  <a href="https://github.com/Dist6/aspa/releases/download/v0.4.1/Aspa-0.4.1-windows-x64.zip"><strong>Download for Windows x64</strong></a> ·
-  <a href="https://github.com/Dist6/aspa/releases/tag/v0.4.1">Release notes</a> ·
+  <a href="https://github.com/Dist6/aspa/releases/download/v0.4.2/Aspa-0.4.2-windows-x64.zip"><strong>Download for Windows x64</strong></a> ·
+  <a href="https://github.com/Dist6/aspa/releases/tag/v0.4.2">Release notes</a> ·
   <a href="#hardware-support">Hardware support</a> ·
   <a href="#resource-use">Resource use</a> ·
   <a href="#build-from-source">Build from source</a>
@@ -24,7 +24,7 @@ I just wanted to open one window, check my temperatures, see how fast my fans we
 If you want to fine-tune your setup, you can draw a fan curve or save a cooling profile for the whole PC.
 
 <p align="center">
-  <img src="docs/images/overview.png" width="32%" alt="Azure theme showing five fans, their RPM and control modes">
+  <img src="docs/images/overview.png" width="32%" alt="Three adjustable fans and two read-only GPU fans in Azure">
   <img src="docs/images/case-curve.png" width="32%" alt="A smooth case fan curve with the live reading and proposed speed">
   <img src="docs/images/history.png" width="32%" alt="Iris theme with CPU temperature history, minimum and peak">
 </p>
@@ -32,14 +32,15 @@ If you want to fine-tune your setup, you can draw a fan curve or save a cooling 
 
 ## Try it
 
-Extract the [0.4.1 pre-release ZIP](https://github.com/Dist6/aspa/releases/tag/v0.4.1) and double-click **Start demo.cmd**. The demo simulates five fans without accessing the motherboard. You can also [build from source](#build-from-source).
+Extract the [0.4.2 pre-release ZIP](https://github.com/Dist6/aspa/releases/tag/v0.4.2) and double-click **Start demo.cmd**. The demo simulates five fans without accessing the motherboard. You can also [build from source](#build-from-source).
 
 **Before trying fan control**, [check your motherboard](HARDWARE.md). The current build can change fan speeds on one board. The ZIP includes Aspa and its sensor helper. You'll need to supply the [matching hardware libraries](#optional-hardware-helper) separately.
 
 - **Adjust one fan.** Drag its bar to preview a speed. Choose **Apply** to confirm or **Esc** to cancel.
-- **Draw a curve.** Choose a temperature source, move the four points, then select **Linear** or **Smooth**. The curve uses the same interpolation as the controller.
-- **Compare temperature and RPM.** Open **History** in the curve editor. Move the cursor to compare both readings at the same moment.
-- **Save a profile.** Open **Profiles**, select a starting point and edit each fan. **Save only** stores the settings. **Apply all** requests control of eligible fans.
+- **Draw a curve.** Choose a temperature source and drag the four points. Turn on **Smooth** for rounded transitions. **Now** shows the current speed setting. **Target** shows what the curve requests at this temperature.
+- **Compare temperature and RPM.** Click the chart icon in the curve editor. Move the cursor to compare both readings at the same moment.
+- **Choose a profile.** Start with Quiet, Balanced, Performance or Gaming. Gaming lets case fans follow GPU temperature while the CPU fan follows CPU temperature. The GPU driver still controls its own fans.
+- **Review before applying.** Open a profile from **Profiles** or the tray. Choose **Apply all** to use it. If you edit a fan, you can **Save only** or **Save and apply all**. When you reopen Aspa, you can review your last applied settings before restoring control.
 
 ## Hardware support
 
@@ -47,7 +48,7 @@ Aspa is still in development. I'm adding support one board at a time. Reading a 
 
 | Stage | Compatibility roadmap |
 | --- | --- |
-| **Available · 0.4.1** | Experimental control on [one MSI board](HARDWARE.md), read-only NVIDIA monitoring and shared RPM readings on other boards through LibreHardwareMonitor. |
+| **Available · 0.4.2** | Experimental control on [one MSI board](HARDWARE.md), read-only NVIDIA monitoring and shared RPM readings on other boards through LibreHardwareMonitor. |
 | **Next · 0.5.0 goal** | Detect more sensors and show which fans Aspa can monitor or control on your PC. |
 | **After that** | Enable control on additional boards as their fan headers, speed limits and recovery behavior are verified. |
 | **Exploring** | Temperature and fan monitoring for AMD and Intel GPUs. |
@@ -63,20 +64,20 @@ Closing the window can leave Aspa running in the tray. Choose **System → Apply
 
 ## Resource use
 
-These are short observations on one Windows PC. The two runs used different builds and workloads. **The demo figure excludes the sensor helper.**
+These are short observations on one Windows PC. **The demo runs without the sensor helper.** The live figures below come from an earlier version.
 
 | Build and workload | Private RAM | Working set | Private commit |
 | --- | ---: | ---: | ---: |
-| 0.4.1 demo · Aspa | 4.07 MB | 31.06 MB | 4.79 MB |
+| 0.4.2 demo · Aspa | 3.91 MB | 23.31 MB | 4.64 MB |
 | 0.4.0 live · Aspa | 0.93 MB | 16.99 MB | 8.18 MB |
 | 0.4.0 live · Aspa.Sensors | 18.52 MB | 34.14 MB | 42.98 MB |
 
-**Live total for 0.4.0** was 19.46 MB of private resident RAM at the highest sample. The two processes averaged about 0.07% of total CPU capacity over 15.7 seconds. This short sample does not measure startup, peak CPU load or long-term stability. A live measurement of 0.4.1 is still pending.
+**Live total for 0.4.0** was 19.46 MB of private resident RAM at the highest sample. The two processes averaged about 0.07% of total CPU capacity over 15.7 seconds. This short sample does not measure startup, peak CPU load or long-term stability. A live measurement of the 0.4.2 pre-release is still pending.
 
 <details>
 <summary>How these numbers were measured</summary>
 
-Windows process counters, in decimal MB. The table reports the maximum observed value of each counter. Demo mode used four samples 1.8 seconds apart. The existing live session used six samples 2.5 seconds apart. CPU use is the change in process CPU time divided by elapsed time and logical processor count. Private RAM counts resident pages unique to a process. The working set includes shared pages, so adding working sets can count the same memory twice.
+Windows process counters, in decimal MB. The demo figures are a single snapshot about three seconds after launch. For the earlier live session, the table shows each counter's highest value across six samples 2.5 seconds apart. CPU use is the change in process CPU time divided by elapsed time and logical processor count. Private RAM counts resident pages unique to a process. The working set includes shared pages, so adding working sets can count the same memory twice.
 
 </details>
 
@@ -142,7 +143,7 @@ Include the Aspa version, Windows version, motherboard model and whether you use
 
 ## License and contributions
 
-Copyright © 2026 Dist6. Aspa, including the Aspa 0.4.1 pre-release, is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). Aspa comes without warranty. Third-party components retain their own licenses.
+Copyright © 2026 Dist6. Aspa is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). Aspa comes without warranty. Third-party components retain their own licenses.
 
 You can use, study, modify and redistribute Aspa, including commercially. If you distribute a modified version, mark your changes and their dates, preserve the required notices and license the covered work under GPLv3. When distributing binaries, provide the corresponding source as described in section 6 of the license.
 

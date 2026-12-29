@@ -1,26 +1,110 @@
 use crate::{gpu::Gpu, model::*, *};
+use slint::ModelExt;
 use std::{collections::VecDeque, fmt::Write};
 pub const PERIOD: [u64; 4] = [500, 1000, 2000, 5000];
 pub const SPAN: [u64; 4] = [30, 60, 120, 300];
 // Preserve delegate identity during polling so Slint keeps pointer capture and focus.
-fn update_rows<T: Clone + 'static>(old: ModelRc<T>, next: Vec<T>, set: impl FnOnce(ModelRc<T>)) {
+fn update_rows<T: Clone + PartialEq + 'static>(
+    old: ModelRc<T>,
+    next: Vec<T>,
+    set: impl FnOnce(ModelRc<T>),
+) {
     if old.row_count() != next.len() {
         set(model(next));
         return;
     }
     for (i, row) in next.into_iter().enumerate() {
-        old.set_row_data(i, row);
+        if old.row_data(i).as_ref() != Some(&row) {
+            old.set_row_data(i, row);
+        }
     }
 }
 const STEPS: usize = 60;
+const BOARD_FANS: [&str; 3] = ["CPU fan", "Rear exhaust", "Front intake"];
+const CHANNELS: [usize; 3] = [0, 2, 3];
+// Only the helper can report a physical control fault. A missing measurement,
+// a zero-RPM GPU or a fan parked by the firmware is not a stall indication.
+fn rpm_warning_index(issue: &str) -> Option<usize> {
+    let channel = issue.strip_prefix("No RPM on channel ")?;
+    match channel {
+        "0" => Some(0),
+        "2" => Some(1),
+        "3" => Some(2),
+        _ => None,
+    }
+}
+fn rpm_warning(name: &str, mode: i32) -> (String, bool) {
+    if matches!(mode, 1 | 2) {
+        // The helper uses the same message for missing readings and for
+        // speeds below 250 RPM. Do not claim that a fan physically stopped.
+        (
+            format!(
+                "{name} · No RPM signal or speed too low. Check that the fan spins before applying again."
+            ),
+            true,
+        )
+    } else {
+        (
+            format!("{name} · No RPM signal. Check the fan and its connection before applying."),
+            false,
+        )
+    }
+}
+fn board_name(ui: &Aspa, index: usize) -> SharedString {
+    ui.get_rows()
+        .row_data(index)
+        .filter(|row| !row.name.is_empty() && !matches!(row.mode.as_str(), "Device" | "Read only"))
+        .map(|row| row.name)
+        .unwrap_or_else(|| BOARD_FANS[index].into())
+}
+fn board_diagnostics(v: board::Reading, age: u128, recovering: bool) -> String {
+    let status = if recovering { "Paused" } else { "Connected" };
+    let mut text = format!("{status} · Sample age {age} ms");
+    for (i, name) in ["CPU", "Rear", "Front"].iter().enumerate() {
+        let _ = write!(text, "\n{name} ({})   ", CHANNELS[i]);
+        let rpm = v[1 + 2 * i];
+        let pct = v[2 + 2 * i];
+        if rpm >= 0 {
+            let _ = write!(text, "{rpm} rpm");
+        } else {
+            text.push('—');
+        }
+        if (0..=100).contains(&pct) {
+            let _ = write!(text, "   {pct}%");
+        } else {
+            text.push_str("   —");
+        }
+        text.push_str(match v[7 + i] {
+            0 => "   System",
+            1 => "   Aspa",
+            2 => "   Manual",
+            _ => "   —",
+        });
+    }
+    text
+}
 type Plot = [Option<f32>; STEPS + 1];
+type CursorSample = Option<(f64, i32)>;
+fn cursor_labels(
+    labels: Vec<CursorSample>,
+    format_value: impl Fn(Option<i32>) -> SharedString + 'static,
+) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(labels).map(move |entry| match entry {
+        Some((stamp, reading)) => slint::format!("{} · -{stamp:.0}s", format_value(Some(reading))),
+        None => SharedString::from("—"),
+    }))
+}
 // Keep the last requested duty separate from the measured duty while the bridge responds.
 fn awaiting(sent: Option<Instant>, requested: i32, actual: i32, manual: bool) -> bool {
     sent.is_some_and(|at| at.elapsed() < Duration::from_secs(3))
         && !(manual && (requested - actual).abs() <= 1 && actual >= 0)
 }
 fn render_plot(trace: &mut Trace, plot: &Plot) {
-    let mut line = String::new();
+    let mut line = String::with_capacity(if plot.iter().any(Option::is_some) {
+        plot.len() * 30
+    } else {
+        0
+    });
     let mut last = None;
     for (i, &v) in plot.iter().enumerate() {
         let Some(y) = v else {
@@ -47,14 +131,15 @@ pub struct Monitor {
     last_event: f64,
     activity: String,
     plot: std::cell::Cell<Option<[Plot; 2]>>,
+    graph_options: std::cell::Cell<Option<(usize, bool, bool)>>,
     transition: Rc<Timer>,
     pub observer: Option<observer::Observer>,
     pub board: Option<board::Board>,
-    wake: Option<Instant>,
     restarting: bool,
     retry_gpu: f64,
     recovery: board::Recovery,
     idle_delay: Option<board::Recovery>,
+    rpm_alert: Option<usize>,
     pub sent: [Option<Instant>; 3],
     pub physical: [Fan; 3],
     pub device: Option<Gpu>,
@@ -67,20 +152,54 @@ pub struct Monitor {
 fn row(name: &str, rpm: Option<i32>, mode: &str, pct: Option<i32>) -> Row {
     Row {
         name: name.into(),
-        rpm: rpm.map_or("— rpm".into(), |v| {
-            if v >= 1000 {
-                format!("{},{:03} rpm", v / 1000, v % 1000).into()
-            } else {
-                format!("{v} rpm").into()
-            }
-        }),
+        rpm: rpm.map_or_else(
+            || "— rpm".into(),
+            |v| {
+                if v >= 1000 {
+                    slint::format!("{},{:03} rpm", v / 1000, v % 1000)
+                } else {
+                    slint::format!("{v} rpm")
+                }
+            },
+        ),
         applying: false,
         target: 0,
         floor: 0,
         pct: pct.unwrap_or(0),
         mode: mode.into(),
-        level: pct.map_or("—".into(), |v| format!("{v}%").into()),
+        level: pct.map_or_else(|| "—".into(), |v| slint::format!("{v}%")),
     }
+}
+pub(crate) fn calibration_result(stage: i32, stable: i32, floor: i32) -> (String, String) {
+    if stable == 0 {
+        return (
+            "No stable speed confirmed".into(),
+            format!(
+                "The fan did not hold steady at 40%. The minimum is {floor}%. Check that the fan is spinning before trying again."
+            ),
+        );
+    }
+    let why = if stage == 7 {
+        format!(
+            "Stable at {stable}%. At {}%, RPM was too low or uneven.",
+            stable - 5
+        )
+    } else {
+        format!("Stable down to {stable}%. All five steps passed.")
+    };
+    let margin = if floor > stable {
+        " Aspa added 5 points for safety."
+    } else {
+        ""
+    };
+    (
+        if stage == 7 {
+            format!("Minimum found · {floor}%")
+        } else {
+            format!("Calibration complete · {floor}% minimum")
+        },
+        format!("{why}{margin} This limit applies only to this session."),
+    )
 }
 fn can_resume(f: &Fan) -> bool {
     match f.mode {
@@ -92,11 +211,11 @@ fn can_resume(f: &Fan) -> bool {
 fn temp_jump(seconds: f64, old: i32, new: i32) -> bool {
     seconds > 0. && seconds <= 6. && (old - new).abs() >= 8
 }
-fn temperature(v: Option<i32>, f: bool) -> String {
+fn temperature(v: Option<i32>, f: bool) -> SharedString {
     match v {
         None => "—".into(),
-        Some(t) if f => format!("{}°F", (t * 9 + 2) / 5 + 32),
-        Some(t) => format!("{t}°C"),
+        Some(t) if f => slint::format!("{}°F", (t * 9 + 2) / 5 + 32),
+        Some(t) => slint::format!("{t}°C"),
     }
 }
 impl Monitor {
@@ -107,14 +226,15 @@ impl Monitor {
             last_event: -60.,
             activity: String::new(),
             plot: Default::default(),
+            graph_options: Default::default(),
             transition: Rc::new(Timer::default()),
             board: None,
             observer: None,
-            wake: None,
             restarting: false,
             retry_gpu: 0.,
             recovery: Default::default(),
             idle_delay: None,
+            rpm_alert: None,
             sent: [None; 3],
             physical: std::array::from_fn(|i| Fan {
                 mode: 0,
@@ -139,7 +259,6 @@ impl Monitor {
         *self = Self::new(demo);
         self.board = session;
         if !demo {
-            self.device = Gpu::open();
             if self.board.is_none() {
                 self.connect();
             }
@@ -150,6 +269,7 @@ impl Monitor {
             return;
         }
         self.sent = [None; 3];
+        self.rpm_alert = None;
         self.idle_delay = None;
         self.observer = None;
         self.recovery = Default::default();
@@ -178,6 +298,25 @@ impl Monitor {
         }
         self.board.as_ref()?.reading
     }
+    pub fn fan_alert(&self) -> bool {
+        self.rpm_alert.is_some()
+    }
+    /// A local snapshot for the diagnostics panel. Never query a device here.
+    pub fn diagnostics(&self) -> String {
+        if self.demo {
+            return "Demo · Simulated readings".into();
+        }
+        let Some(board) = self.board.as_ref() else {
+            return "Read only · No control channels".into();
+        };
+        if board.failed {
+            return "Disconnected · No current readings".into();
+        }
+        match board.reading {
+            Some(v) => board_diagnostics(v, board.sample_age_ms(), self.recovering()),
+            None => "Waiting for sensor readings".into(),
+        }
+    }
     pub fn resume(&mut self) {
         self.sent = [None; 3];
         self.transition.stop();
@@ -185,16 +324,19 @@ impl Monitor {
         self.rpms.clear();
         self.samples.clear();
         self.plot.set(None);
+        self.graph_options.set(None);
         if self.demo {
             return;
         }
-        self.wake = Some(Instant::now());
         self.restarting = true;
         self.device = None;
         self.retry_gpu = 0.;
         board::log_event("Windows resumed. Waiting for fresh readings.");
     }
     pub fn poll(&mut self, ui: &Aspa) {
+        self.poll_at(ui, Instant::now())
+    }
+    pub(crate) fn poll_at(&mut self, ui: &Aspa, now: Instant) {
         if let Some(obs) = &mut self.observer {
             let status = obs.poll();
             ui.set_observing(true);
@@ -292,15 +434,24 @@ impl Monitor {
             ui.set_trial_duty(v[2 + index * 2]);
             if v[12] >= 6 {
                 self.calibrating = None;
-                let text = if v[13] > 0 {
-                    format!(
-                        "The fan ran steadily at {}%. Aspa will use {}% as the minimum for this session.",
-                        v[13],
-                        v[9 + index]
-                    )
-                } else {
-                    "No lower speed confirmed. Limit stays at 40%.".into()
-                };
+                let (title, text) = calibration_result(v[12], v[13], v[9 + index]);
+                board::log_event(&format!(
+                    "Calibration channel {}: phase {}, stable {}%, floor {}%, mode after test {}",
+                    index + 1,
+                    v[12],
+                    v[13],
+                    v[9 + index],
+                    v[7 + index]
+                ));
+                ui.set_result_title(title.into());
+                ui.set_restored_mode(
+                    match v[7 + index] {
+                        0 => "System control restored",
+                        2 => "Previous manual setting restored",
+                        _ => "Check the fan mode and RPM",
+                    }
+                    .into(),
+                );
                 ui.set_result(text.into());
             }
         }
@@ -308,11 +459,29 @@ impl Monitor {
             self.sent = [None; 3];
         }
         if board.reset || board.failed {
+            let preserve_rpm = self.rpm_alert.is_some()
+                && board.transient
+                && !board.failed
+                && self.calibrating.is_none()
+                && self.physical.iter().all(|f| f.mode == 0);
+            if preserve_rpm {
+                // A later idle timeout cannot dismiss a real RPM warning.
+                board.issue = ui.get_issue().to_string();
+            } else if !board.transient
+                && !board.failed
+                && let Some(i) = rpm_warning_index(&board.issue)
+            {
+                let (message, active) = rpm_warning(&board_name(ui, i), self.physical[i].mode);
+                board.issue = message;
+                self.rpm_alert = active.then_some(i);
+            } else {
+                self.rpm_alert = None;
+            }
             if self.calibrating.take().is_some() {
                 ui.set_stage(-1);
                 ui.set_result(board.issue.as_str().into());
             }
-            let delay = board.transient && !board.failed;
+            let delay = board.transient && !board.failed && !preserve_rpm;
             let lost = self.physical.iter().any(|f| f.mode > 0 && !can_resume(f));
             self.idle_delay = None;
             if delay && !board.issue.is_empty() {
@@ -332,7 +501,7 @@ impl Monitor {
                 }
             }
             if self.physical.iter().any(|f| f.mode > 0) {
-                self.recovery.delay(Instant::now());
+                self.recovery.delay(now);
             } else {
                 self.recovery = Default::default();
             }
@@ -341,7 +510,10 @@ impl Monitor {
             ui.set_comparing(false);
             ui.set_planning(false);
             ui.set_library(false);
-            if matches!(ui.get_panel(), 1 | 5 | 7 | 8 | 15 | 16 | 17 | 18 | 19 | 21) {
+            if matches!(
+                ui.get_panel(),
+                1 | 5 | 7 | 8 | 15 | 16 | 17 | 18 | 19 | 21 | 23
+            ) {
                 ui.set_panel(0);
             }
             ui.set_issue(board.issue.as_str().into());
@@ -349,10 +521,10 @@ impl Monitor {
         // With no active targets there is no control session to resume. Only
         // dismiss a timing alert after four healthy reports. Never clear faults.
         if !board.reset
-            && board.fresh
+            && board.timely()
             && let Some(v) = board.reading
             && let Some(check) = &mut self.idle_delay
-            && check.ready(Instant::now(), v, [false; 3])
+            && check.ready(now, v, [false; 3])
         {
             self.idle_delay = None;
             if ui.get_delay_active() {
@@ -363,30 +535,45 @@ impl Monitor {
         }
         if let Some(started) = self.recovery.started {
             let channels = std::array::from_fn(|i| self.physical[i].mode > 0);
-            let expired = match self.wake {
-                Some(wake) => wake.elapsed() > Duration::from_secs(120),
-                None => started.elapsed() > Duration::from_secs(30),
-            };
-            if expired {
+            // Time alone neither authorizes a write nor cancels an Apply.
+            // While waiting, poll sends only read (firmware control). This
+            // session ends on cancellation, a hard fault or a closed pipe.
+            let gpu_ok = !self.physical.iter().any(|f| f.mode == 2 && f.gpu)
+                || self
+                    .device
+                    .as_ref()
+                    .and_then(Gpu::temperature)
+                    .is_some_and(|t| (1..130).contains(&t));
+            if !board.reset
+                && board.fresh
+                && let Some(v) = board.reading
+                && let Some(reason) = board::recovery_fault(v, channels)
+            {
+                board::log_event(reason);
                 for f in &mut self.physical {
                     f.mode = 0;
                 }
                 self.recovery = Default::default();
                 ui.set_delay_active(false);
-                board.issue = "Recovery expired. Check RPM and apply again.".into();
-                board::log_event(&board.issue);
+                board.issue = reason.into();
                 ui.set_issue(board.issue.as_str().into());
-            } else if !board.reset
-                && board.fresh
+            } else if !gpu_ok || (board.fresh && !board.timely()) {
+                self.recovery.delay(now);
+            } else if board.timely()
                 && let Some(v) = board.reading
-                && (!self.physical.iter().any(|f| f.mode == 2 && f.gpu)
-                    || self.device.as_ref().and_then(Gpu::temperature).is_some())
-                && self.recovery.ready(Instant::now(), v, channels)
+                && self.recovery.ready(now, v, channels)
             {
                 self.recovery = Default::default();
                 board::log_event(&format!(
-                    "Four fresh samples verified. Resuming session control {:?}; RPM [{}, {}, {}]; duty [{}, {}, {}]",
-                    channels, v[1], v[3], v[5], v[2], v[4], v[6]
+                    "Four fresh samples verified after {} ms. Resuming session control {:?}; RPM [{}, {}, {}]; duty [{}, {}, {}]",
+                    now.saturating_duration_since(started).as_millis(),
+                    channels,
+                    v[1],
+                    v[3],
+                    v[5],
+                    v[2],
+                    v[4],
+                    v[6]
                 ));
                 if ui.get_delay_active() {
                     ui.set_delay_active(false);
@@ -395,10 +582,25 @@ impl Monitor {
                 }
             }
         }
-        if self.recovery.started.is_none() {
-            self.wake = None;
-        }
+        ui.set_recovery_progress(
+            self.recovery
+                .started
+                .map_or(-1, |_| self.recovery.progress(now) as i32),
+        );
         if let Some(v) = board.reading {
+            // A fresh, verified manual mode after a new Apply resolves this
+            // warning. Normal System readings alone must not discard it.
+            if let Some(i) = self.rpm_alert
+                && board.timely()
+                && self.physical[i].mode > 0
+                && v[7 + i] == 1
+                && v[1 + 2 * i] >= 250
+                && v[12] == 0
+            {
+                self.rpm_alert = None;
+                board.issue.clear();
+                ui.set_issue("".into());
+            }
             for (i, f) in self.physical.iter().enumerate() {
                 if f.mode != 1 || !awaiting(self.sent[i], f.manual, v[2 + 2 * i], v[7 + i] == 1) {
                     self.sent[i] = None;
@@ -416,10 +618,35 @@ impl Monitor {
         }
         ui.set_failed(board.failed);
         if before != board.reading.is_some()
-            && matches!(ui.get_panel(), 1 | 5 | 7 | 8 | 15 | 16 | 17 | 18 | 19 | 21)
+            && matches!(
+                ui.get_panel(),
+                1 | 5 | 7 | 8 | 15 | 16 | 17 | 18 | 19 | 21 | 23
+            )
         {
             ui.set_panel(0);
         }
+    }
+    pub fn recovering(&self) -> bool {
+        self.recovery.started.is_some()
+    }
+    pub fn cancel_recovery(&mut self, ui: &Aspa) {
+        if !self.recovering() {
+            return;
+        }
+        self.recovery = Default::default();
+        for f in &mut self.physical {
+            f.mode = 0;
+        }
+        self.sent = [None; 3];
+        ui.set_recovery_progress(-1);
+        if ui.get_delay_active() {
+            ui.set_delay_active(false);
+            ui.set_issue("".into());
+            if let Some(b) = self.board.as_mut() {
+                b.issue.clear();
+            }
+        }
+        board::log_event("Automatic recovery cancelled by user. Last settings retained.");
     }
     pub fn simulate(t: f64) -> [i32; 2] {
         [0., 1.8].map(|k| {
@@ -442,6 +669,13 @@ impl Monitor {
         }
     }
     pub fn sample(&mut self, t: f64) {
+        self.sample_with_activity(t, true);
+    }
+    pub fn sample_hidden(&mut self, t: f64) {
+        self.sample_with_activity(t, false);
+    }
+    fn sample_with_activity(&mut self, t: f64, show_activity: bool) {
+        self.graph_options.set(None);
         let mut gpu_temp = self.device.as_ref().and_then(Gpu::temperature);
         if !self.demo && t >= self.retry_gpu && gpu_temp.is_none() {
             self.device = None;
@@ -460,13 +694,18 @@ impl Monitor {
             [self.read_board().map(|a| a[0]).filter(|n| *n > 0), gpu_temp]
         };
         if let Some(g) = self.device.as_ref().filter(|_| !self.demo) {
-            let activity = g.activity();
+            let activity = show_activity.then(|| g.activity()).unwrap_or_default();
             if let Some((prev, [_, Some(old)])) = self.samples.back()
                 && let Some(current) = values[1]
                 && temp_jump(t - *prev, *old, current)
                 && t - self.last_event >= 4.
             {
                 let repeated = g.temperature();
+                let activity = if show_activity {
+                    activity.as_str()
+                } else {
+                    "hidden"
+                };
                 board::log_event(&format!(
                     "GPU {old} C ({}) -> {current} C ({activity}) in {:.1}s, second read {:?} C, CPU {:?} C",
                     self.activity,
@@ -476,7 +715,11 @@ impl Monitor {
                 ));
                 self.last_event = t;
             }
-            self.activity = activity;
+            if show_activity {
+                self.activity = activity;
+            } else {
+                self.activity.clear();
+            }
         } else if !self.demo {
             self.activity.clear();
         }
@@ -528,15 +771,16 @@ impl Monitor {
                 [None; STEPS + 1],
             );
         };
-        let format_value = |v: Option<i32>| {
+        let fahrenheit = c.fahrenheit;
+        let format_value = move |v: Option<i32>| {
             if rpm {
-                v.map_or_else(|| "—".to_owned(), |v| v.to_string())
+                v.map_or_else(|| "—".into(), |v| slint::format!("{v}"))
             } else {
-                temperature(v, c.fahrenheit)
+                temperature(v, fahrenheit)
             }
         };
         let span = SPAN[c.history] as f64;
-        let mut visible = Vec::new();
+        let mut visible = Vec::with_capacity(samples.len().min((span as usize + 7) * 2 + 1));
         let mut avg = None;
         let mut previous = None;
         for &(time, vals) in samples {
@@ -562,8 +806,10 @@ impl Monitor {
         let low = readings.clone().min();
         let peak = readings.max();
         let mut plot = [None; STEPS + 1];
-        let mut labels = Vec::new();
-        if c.graphs {
+        let labels = if c.graphs {
+            // The cursor reads one position at a time. Keep the raw value and
+            // timestamp for each position and only format the requested label.
+            let mut labels = Vec::with_capacity(STEPS * 4 + 1);
             let mut cursor = 0;
             for x in 0..=STEPS * 4 {
                 let age = span * (1. - x as f64 / (STEPS * 4) as f64);
@@ -588,16 +834,15 @@ impl Monitor {
                 } else {
                     (end, right_raw)
                 };
-                labels.push(SharedString::from(if v.is_some() {
-                    format!("{} · -{stamp:.0}s", format_value(reading))
-                } else {
-                    "—".into()
-                }));
+                labels.push(v.and(reading).map(|n| (stamp, n)));
                 if x % 4 == 0 {
                     plot[x / 4] = v.map(|n| n as f32);
                 }
             }
-        }
+            cursor_labels(labels, format_value)
+        } else {
+            ModelRc::default()
+        };
         // Include the smoothed line and raw extremes. Use evenly spaced ticks.
         let mut bottom = low.unwrap_or(30);
         let mut top = peak.unwrap_or(50);
@@ -613,53 +858,61 @@ impl Monitor {
         }
         let mut trace = Trace {
             degrees: current[i].unwrap_or(-1),
-            low: format_value(low).into(),
-            upper: format_value(Some(base + 2 * step)).into(),
-            middle: format_value(Some(base + step)).into(),
-            lower: format_value(Some(base)).into(),
-            peak: format_value(peak).into(),
-            trend: format_value(avg.map(|a| a.round() as i32)).into(),
-            value: format_value(current[i]).into(),
-            samples: model(labels),
+            low: format_value(low),
+            upper: format_value(Some(base + 2 * step)),
+            middle: format_value(Some(base + step)),
+            lower: format_value(Some(base)),
+            peak: format_value(peak),
+            trend: format_value(avg.map(|a| a.round() as i32)),
+            value: format_value(current[i]),
+            samples: labels,
             ..Default::default()
         };
         render_plot(&mut trace, &plot);
         (trace, plot)
     }
     fn graphs(&self, ui: &Aspa, c: &Config) {
+        // Editing a fan or updating its acknowledgement can redraw the window
+        // several times between sensor samples. Keep the current graph intact.
+        let options = Some((c.history, c.fahrenheit, c.graphs));
+        if self.graph_options.replace(options) == options {
+            return;
+        }
         let (cpu, a) = self.trace(0, c);
         let (gpu, b) = self.trace(1, c);
         let targets = [a, b];
         let old = self.plot.replace(Some(targets));
         self.transition.stop();
         let mut traces = vec![cpu, gpu];
-        if let Some(from) = old.filter(|prev| {
-            c.graphs
-                && ui.get_plot() >= 0
-                && traces.iter().enumerate().all(|(i, t)| {
-                    ui.get_traces()
-                        .row_data(i)
-                        .is_some_and(|o| o.upper == t.upper && o.lower == t.lower)
-                })
-                && *prev != targets
-                && ui.window().is_visible()
-                && !ui.window().is_minimized()
-                && ui.get_panel() == 0
-        }) {
+        // Only one chart can be visible in the header. Publish the other
+        // chart immediately and never animate it offscreen.
+        let i = ui.get_plot() as usize;
+        if let Some(old) = old
+            && c.graphs
+            && i < traces.len()
+            && old[i] != targets[i]
+            && ui
+                .get_traces()
+                .row_data(i)
+                .is_some_and(|o| o.upper == traces[i].upper && o.lower == traces[i].lower)
+            && ui.window().is_visible()
+            && !ui.window().is_minimized()
+            && ui.get_panel() == 0
+        {
             let clock = Instant::now();
             let stop = Rc::downgrade(&self.transition);
             let weak = ui.as_weak();
-            let draw = move |t: f32, traces: &mut [Trace]| {
-                for i in 0..2 {
-                    let plot = std::array::from_fn(|j| match (from[i][j], targets[i][j]) {
-                        (Some(start), Some(end)) => Some(start + (end - start) * t),
-                        (_, end) => end,
-                    });
-                    render_plot(&mut traces[i], &plot);
-                }
+            let (from, to) = (old[i], targets[i]);
+            let draw = move |t: f32, trace: &mut Trace| {
+                let plot = std::array::from_fn(|j| match (from[j], to[j]) {
+                    (Some(start), Some(end)) => Some(start + (end - start) * t),
+                    (_, end) => end,
+                });
+                render_plot(trace, &plot);
             };
-            draw(0., &mut traces);
-            let mut frames = traces.clone();
+            let target = traces[i].clone();
+            draw(0., &mut traces[i]);
+            let mut frame = traces[i].clone();
             self.transition
                 .start(TimerMode::Repeated, Duration::from_millis(20), move || {
                     let Some(timer) = stop.upgrade() else { return };
@@ -668,24 +921,26 @@ impl Monitor {
                         return;
                     };
                     let t = (clock.elapsed().as_secs_f32() / 0.30).min(1.);
-                    if t >= 1. {
+                    let m = u.get_traces();
+                    if t >= 1.
+                        || u.get_plot() != i as i32
+                        || !u.window().is_visible()
+                        || u.window().is_minimized()
+                    {
                         timer.stop();
-                    }
-                    if !u.window().is_visible() || u.window().is_minimized() {
-                        timer.stop();
+                        m.set_row_data(i, target.clone());
                         return;
                     }
-                    draw(t * t * (3. - 2. * t), &mut frames);
-                    let m = u.get_traces();
-                    for (i, frame) in frames.iter().enumerate() {
-                        m.set_row_data(i, frame.clone());
-                    }
+                    draw(t * t * (3. - 2. * t), &mut frame);
+                    m.set_row_data(i, frame.clone());
                 });
         }
         update_rows(ui.get_traces(), traces, |m| ui.set_traces(m));
     }
     pub fn draw(&self, ui: &Aspa, c: &Config, p: &Profile) {
-        ui.set_activity(self.activity.as_str().into());
+        if ui.get_activity() != self.activity.as_str() {
+            ui.set_activity(self.activity.as_str().into());
+        }
         if ui.get_comparing() {
             self.rpm_history(ui, c);
         }
@@ -717,19 +972,20 @@ impl Monitor {
         } else {
             vec![]
         };
-        if let Some(v) = self.read_board() {
-            let mut board_rows = Vec::new();
-            for (j, name) in ["CPU fan", "Rear exhaust", "Front intake"]
-                .into_iter()
-                .enumerate()
-            {
+        if let Some(v) = self
+            .read_board()
+            .or_else(|| self.recovering().then_some([-1; 14]))
+        {
+            let mut board_rows = Vec::with_capacity(3 + rows.len());
+            for (j, name) in BOARD_FANS.into_iter().enumerate() {
                 let pct = v[2 + j * 2];
                 let rpm = v[1 + j * 2];
-                let mode = if self.recovery.started.is_some()
-                    && self.physical[j].mode > 0
-                    && v[7 + j] == 0
-                {
+                let mode = if self.recovering() && self.physical[j].mode > 0 {
                     "Paused"
+                } else if v[7 + j] < 0 {
+                    "Waiting"
+                } else if self.physical[j].mode > 0 && v[7 + j] == 0 {
+                    "System · Pending"
                 } else if v[7 + j] == 0 {
                     "System"
                 } else if v[7 + j] == 1 && self.physical[j].mode == 2 {
@@ -747,7 +1003,11 @@ impl Monitor {
                     mode,
                     (0..=100).contains(&pct).then_some(pct),
                 );
-                channel.target = self.physical[j].manual;
+                channel.target = if mode == "Paused" && self.physical[j].mode == 2 {
+                    0
+                } else {
+                    self.physical[j].manual
+                };
                 channel.applying = self.physical[j].mode == 1
                     && awaiting(self.sent[j], channel.target, pct, v[7 + j] == 1);
                 channel.floor = if j == 0 { 60 } else { v[9 + j].clamp(25, 40) };
@@ -760,7 +1020,11 @@ impl Monitor {
             ui.set_current(r.level.trim_end_matches('%').parse().unwrap_or(-1));
         }
         if !self.demo {
-            let offset = if self.read_board().is_some() { 0 } else { 3 };
+            let offset = if self.read_board().is_some() || self.recovering() {
+                0
+            } else {
+                3
+            };
             for (i, r) in rows.iter_mut().enumerate() {
                 if let Some(name) = c.aliases.get(&(i + offset)) {
                     r.name = name.as_str().into();
@@ -790,6 +1054,138 @@ fn bounded() {
 #[cfg(test)]
 mod plot_tests {
     use super::*;
+    #[test]
+    fn rpm_warnings_match_only_real_board_channels() {
+        for (i, id) in [0, 2, 3].into_iter().enumerate() {
+            assert_eq!(
+                rpm_warning_index(&format!("No RPM on channel {id}")),
+                Some(i)
+            );
+        }
+        for issue in [
+            "No RPM on channel 1",
+            "No RPM on channel 30",
+            "GPU 0 RPM",
+            "No RPM",
+            "Missing sensor",
+            "Sensor queue stalled",
+        ] {
+            assert_eq!(rpm_warning_index(issue), None);
+        }
+        for mode in [1, 2] {
+            let (text, active) = rpm_warning("Radiator intake", mode);
+            assert!(active && text.contains("Radiator intake") && text.contains("No RPM"));
+            assert!(!text.contains("stopped"));
+        }
+        assert!(!rpm_warning("System fan", 0).1);
+        assert!(!rpm_warning("System fan", -2).1);
+    }
+    #[test]
+    fn local_diagnostics_distinguish_zero_missing_and_external_control() {
+        let v = [48, 1200, 72, -1, -1, 0, 40, 0, 2, 1, 40, 40, 0, 0];
+        let text = board_diagnostics(v, 450, false);
+        let lines = text.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|line| line.chars().count() <= 40));
+        assert!(lines[0].contains("450 ms"));
+        assert!(lines[1].contains("1200 rpm") && lines[1].contains("System"));
+        assert!(
+            lines[2].contains("Manual") && !lines[2].contains("rpm") && !lines[2].contains('%')
+        );
+        assert!(
+            lines[3].contains("0 rpm") && lines[3].contains("40%") && lines[3].contains("Aspa")
+        );
+        assert!(board_diagnostics(v, 300, true).starts_with("Paused"));
+    }
+    #[test]
+    fn hidden_samples_preserve_temperature_and_rpm_history() {
+        let mut visible = Monitor::new(true);
+        let mut hidden = Monitor::new(true);
+        for t in 0..80 {
+            visible.sample(5. * t as f64);
+            hidden.sample_hidden(5. * t as f64);
+        }
+        assert_eq!(hidden.samples, visible.samples);
+        assert_eq!(hidden.rpms, visible.rpms);
+        assert!(!hidden.fan_alert());
+        assert!(hidden.diagnostics().contains("Simulated"));
+    }
+    #[test]
+    fn cursor_labels_format_only_the_requested_position() {
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let count = calls.clone();
+        let labels = cursor_labels(vec![Some((2., 40)); STEPS * 4 + 1], move |v| {
+            count.set(count.get() + 1);
+            temperature(v, true)
+        });
+        assert_eq!(labels.row_count(), 241);
+        assert_eq!(calls.get(), 0);
+        assert_eq!(labels.row_data(45).unwrap(), "104°F · -2s");
+        assert_eq!(calls.get(), 1);
+        assert!(labels.row_data(241).is_none());
+        assert_eq!(calls.get(), 1);
+    }
+    #[test]
+    fn cursor_labels_preserve_raw_readings_and_gaps() {
+        let mut m = Monitor::new(true);
+        let mut c = Config {
+            history: 0,
+            ..Default::default()
+        };
+        m.samples.extend([
+            (0., [Some(40), None]),
+            (2., [Some(52), None]),
+            (30., [Some(60), None]),
+        ]);
+        let tr = m.trace(0, &c).0;
+        assert_eq!(tr.samples.row_data(0).unwrap(), "40°C · -30s");
+        assert_eq!(tr.samples.row_data(16).unwrap(), "52°C · -28s");
+        assert_eq!(tr.samples.row_data(120).unwrap(), "—");
+        assert_eq!(tr.samples.row_data(240).unwrap(), "60°C · -0s");
+        c.graphs = false;
+        let disabled = m.trace(0, &c).0;
+        assert_eq!(disabled.samples.row_count(), 0);
+        assert_eq!(disabled.value, tr.value);
+    }
+    #[test]
+    fn unchanged_rows_do_not_notify_slint() {
+        struct Changes(std::cell::Cell<usize>);
+        impl Model for Changes {
+            type Data = i32;
+            fn row_count(&self) -> usize {
+                3
+            }
+            fn row_data(&self, i: usize) -> Option<i32> {
+                Some(i as i32)
+            }
+            fn set_row_data(&self, _: usize, _: i32) {
+                self.0.set(self.0.get() + 1)
+            }
+            fn model_tracker(&self) -> &dyn slint::ModelTracker {
+                &()
+            }
+        }
+        let data = Rc::new(Changes(std::cell::Cell::new(0)));
+        update_rows(data.clone().into(), vec![0, 1, 2], |_| panic!());
+        assert_eq!(data.0.get(), 0);
+        update_rows(data.clone().into(), vec![0, 4, 2], |_| panic!());
+        assert_eq!(data.0.get(), 1);
+    }
+    #[test]
+    fn calibration_distinguishes_usable_limits_from_failure() {
+        let (title, body) = calibration_result(7, 30, 35);
+        assert_eq!(title, "Minimum found · 35%");
+        assert!(body.contains("30%") && body.contains("25%") && body.contains("5 points"));
+        assert!(
+            calibration_result(6, 20, 25)
+                .1
+                .contains("five steps passed")
+        );
+        assert!(!calibration_result(7, 40, 40).1.contains("5 points"));
+        let (title, body) = calibration_result(7, 0, 40);
+        assert!(!title.contains("complete"));
+        assert!(body.contains("40%"));
+    }
     #[test]
     fn tray_samples_form_a_continuous_trend_with_raw_labels() {
         let mut m = Monitor::new(true);
@@ -854,6 +1250,7 @@ mod plot_tests {
         let tr = Monitor::series(&m.rpms, 0, &c, true).0;
         assert_eq!(tr.low, "1000");
         assert_eq!(tr.value, "1200");
+        assert_eq!(tr.samples.row_data(240).unwrap(), "1200 · -0s");
         m.resume();
         assert!(m.rpms.is_empty());
     }

@@ -52,8 +52,6 @@ fn main() -> Result<(), slint::PlatformError> {
     if std::env::args_os().any(|s| s == "--gpu-check") {
         return preview::gpu_check();
     }
-    let ui = Aspa::new()?;
-    ui.set_version(env!("CARGO_PKG_VERSION").into());
     let preview = cfg!(feature = "preview") && std::env::args().any(|s| s == "--preview");
     let demo = std::env::args().any(|s| s == "--demo");
     let instance = if preview {
@@ -65,6 +63,11 @@ fn main() -> Result<(), slint::PlatformError> {
             Err(e) => return Err(slint::PlatformError::Other(e.to_string())),
         }
     };
+    // A second launch only signals the current instance. Avoid constructing
+    // a second window or initializing the renderer for that path.
+    let ui = Aspa::new()?;
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_build_id(option_env!("ASPA_BUILD_ID").unwrap_or("").into());
     let tray = if preview {
         None
     } else {
@@ -84,18 +87,14 @@ fn main() -> Result<(), slint::PlatformError> {
         demo,
     );
 
-    if !preview {
-        ui.set_loading(
-            if demo {
-                "Preparing demo…"
-            } else {
-                "Starting sensor helper…"
-            }
-            .into(),
-        );
+    if preview || demo {
+        app.monitor.regulate(app.elapsed, &app.profile);
+        app.monitor.sample(app.elapsed);
+    } else {
+        // First LIVE sample runs from the clock after show(). Let the
+        // window paint before probing GPU libraries on the UI thread.
+        ui.set_loading("Starting sensor helper…".into());
     }
-    app.monitor.regulate(app.elapsed, &app.profile);
-    app.monitor.sample(app.elapsed);
     app.sync(&ui);
     if !valid {
         notice(&ui, "Unreadable settings preserved. Session only.")
@@ -128,6 +127,11 @@ fn main() -> Result<(), slint::PlatformError> {
         .at(t)
     });
     bind!(on_plan, |a, u, op, i| { a.plan(u, op, i) });
+    bind!(on_inspect_sensors, |a, u| {
+        if u.get_panel() == 24 {
+            u.set_diagnostics(a.monitor.diagnostics().into());
+        }
+    });
     bind!(on_compare, |a, u| {
         if u.get_panel() == 1 && u.get_mode() == 2 && a.c.graphs {
             a.monitor.rpm_history(u, &a.c);
@@ -163,7 +167,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 a.c.names[i as usize] = name.trim().into();
             } else {
                 let id = i as usize
-                    + if a.monitor.read_board().is_some() {
+                    + if a.monitor.read_board().is_some() || a.monitor.recovering() {
                         0
                     } else {
                         3
@@ -204,6 +208,7 @@ fn main() -> Result<(), slint::PlatformError> {
         slint::CloseRequestResponse::HideWindow
     });
     let clock = Timer::default();
+    let tray_hwnd = tray.as_ref().map(windows::Tray::hwnd);
     let weak = ui.as_weak();
     let start = Instant::now();
     let mut clipped_size = None;
@@ -248,7 +253,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     continue;
                 }
                 if id >= 3 {
-                    a.choose(&u, id - 3)
+                    a.tray_profile(&u, id - 3)
                 }
             }
             if u.window().is_minimized() && a.tray && a.c.minimize_tray && u.window().is_visible() {
@@ -279,8 +284,19 @@ fn main() -> Result<(), slint::PlatformError> {
             if poll_due && !a.monitor.demo {
                 let was_connected = u.get_connected();
                 let was_failed = u.get_failed();
+                let was_recovering = a.monitor.recovering();
                 let waiting = a.monitor.sent.iter().any(Option::is_some);
                 a.monitor.poll(&u);
+                let alert = a.monitor.fan_alert();
+                if u.get_fan_alert() != alert {
+                    u.set_fan_alert(alert);
+                    if let Some(hwnd) = tray_hwnd {
+                        windows::fan_status(hwnd, alert);
+                    }
+                }
+                if !hidden && u.get_panel() == 24 {
+                    u.set_diagnostics(a.monitor.diagnostics().into());
+                }
                 if waiting && !hidden && now < next {
                     a.monitor.draw(&u, &a.c, &a.profile);
                 }
@@ -294,7 +310,10 @@ fn main() -> Result<(), slint::PlatformError> {
                         u.set_loading(board.startup.into());
                     }
                 }
-                if was_connected != u.get_connected() || was_failed != u.get_failed() {
+                if was_connected != u.get_connected()
+                    || was_failed != u.get_failed()
+                    || was_recovering != a.monitor.recovering()
+                {
                     next = 0.;
                     u.set_naming(-1);
                 }
@@ -319,7 +338,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 monitor::PERIOD[a.c.interval] as f64 / 1000.
             };
             if now >= next || next > now + period {
-                a.monitor.sample(a.elapsed);
+                if hidden && a.c.reduce {
+                    a.monitor.sample_hidden(a.elapsed);
+                } else {
+                    a.monitor.sample(a.elapsed);
+                }
                 if !u.get_loading().is_empty()
                     && (a.monitor.demo
                         || u.get_connected()
@@ -332,6 +355,19 @@ fn main() -> Result<(), slint::PlatformError> {
                 if !hidden {
                     a.monitor.draw(&u, &a.c, &a.profile)
                 }
+            }
+            if !hidden
+                && a.offer_restore
+                && u.get_panel() == 0
+                && u.get_pending() < 0
+                && u.get_naming() < 0
+                && u.get_loading().is_empty()
+                && u.get_tip().is_empty()
+                && u.get_issue().is_empty()
+                && u.get_connected()
+                && a.monitor.can_apply_plan()
+            {
+                a.show_restore(&u);
             }
         });
     }

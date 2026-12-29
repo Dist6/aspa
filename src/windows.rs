@@ -181,18 +181,95 @@ pub fn launch(on: bool) -> bool {
         result == 0 || (!on && result == ERROR_FILE_NOT_FOUND)
     }
 }
-static ITEMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static EVENTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-pub fn profiles(names: Vec<String>) {
-    *ITEMS.lock().unwrap() = names;
+// Keep large user libraries out of the Win32 popup. The final item opens
+// the full list instead. IDs 1, 2 and usize::MAX belong to window actions.
+pub const MORE_PROFILES: usize = 12;
+const FIRST_PROFILE: usize = 3;
+struct MenuItems {
+    generation: u64,
+    entries: Vec<String>,
+}
+impl MenuItems {
+    fn update(&mut self, entries: Vec<String>) {
+        if self.entries != entries {
+            self.entries = entries;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+    fn accepts(&self, id: usize, generation: Option<u64>) -> bool {
+        matches!(id, 1 | 2 | usize::MAX)
+            || (generation == Some(self.generation)
+                && (FIRST_PROFILE..FIRST_PROFILE + self.entries.len()).contains(&id))
+    }
+}
+static ITEMS: Mutex<MenuItems> = Mutex::new(MenuItems {
+    generation: 0,
+    entries: Vec::new(),
+});
+static EVENTS: Mutex<Vec<(usize, Option<u64>)>> = Mutex::new(Vec::new());
+fn menu_entries<'a>(demo: bool, names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    names
+        .take(MORE_PROFILES + 1)
+        .enumerate()
+        .map(|(i, name)| {
+            if i == MORE_PROFILES {
+                return "More profiles…".to_owned();
+            }
+            let label = name.replace('&', "&&");
+            if demo {
+                format!("Demo · {label}")
+            } else {
+                format!("Review {label}…")
+            }
+        })
+        .collect()
+}
+pub fn profiles<'a>(demo: bool, names: impl Iterator<Item = &'a str>) {
+    ITEMS.lock().unwrap().update(menu_entries(demo, names));
 }
 pub fn events() -> Vec<usize> {
-    std::mem::take(&mut *EVENTS.lock().unwrap())
+    let pending = std::mem::take(&mut *EVENTS.lock().unwrap());
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    // Entries may have moved while TrackPopupMenu was blocking on the
+    // tray thread. Never resolve a stale ID against a different profile.
+    let current = ITEMS.lock().unwrap();
+    pending
+        .into_iter()
+        .filter_map(|(id, generation)| current.accepts(id, generation).then_some(id))
+        .collect()
+}
+#[test]
+fn tray_commands_require_the_matching_profile_list() {
+    let mut menu = MenuItems {
+        generation: 0,
+        entries: Vec::new(),
+    };
+    menu.update(menu_entries(false, ["A&B", "Quit"].into_iter()));
+    assert_eq!(menu.entries, ["Review A&&B…", "Review Quit…"]);
+    let shown = Some(menu.generation);
+    assert!(menu.accepts(3, shown));
+    assert!(!menu.accepts(5, shown));
+    menu.update(menu_entries(false, ["Quit"].into_iter()));
+    assert!(!menu.accepts(3, shown));
+    assert!(menu.accepts(2, None));
+    assert!(menu.accepts(usize::MAX, None));
+    assert!(!menu.accepts(0, None));
+    let many = menu_entries(true, std::iter::repeat("profile"));
+    assert_eq!(many.len(), MORE_PROFILES + 1);
+    assert_eq!(many[MORE_PROFILES], "More profiles…");
 }
 const EVENT: u32 = WM_APP + 10;
 const READD: u32 = WM_APP + 11;
 const STOP: u32 = WM_APP + 12;
 const UPDATE_AVAILABLE: u32 = WM_APP + 13;
+const FAN_STATUS: u32 = WM_APP + 14;
+pub fn fan_status(hwnd: isize, warning: bool) {
+    unsafe {
+        PostMessageW(hwnd as HWND, FAN_STATUS, warning as usize, 0);
+    }
+}
 pub fn notify_update(hwnd: isize) {
     unsafe {
         PostMessageW(hwnd as HWND, UPDATE_AVAILABLE, 0, 0);
@@ -219,21 +296,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         if msg != EVENT {
             return DefWindowProcW(hwnd, msg, w, l);
         }
+        let mut generation = None;
         let id = match l as u32 {
             WM_LBUTTONUP => 1,
             NIN_BALLOONUSERCLICK => usize::MAX,
             WM_RBUTTONUP => {
                 let menu = CreatePopupMenu();
+                if menu.is_null() {
+                    return 0;
+                }
                 AppendMenuW(menu, MF_STRING, 1, w!("Open Aspa"));
-                AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
                 {
-                    for (i, name) in ITEMS.lock().unwrap().iter().enumerate() {
-                        AppendMenuW(
-                            menu,
-                            MF_STRING,
-                            3 + i,
-                            wide(&name.replace('&', "&&")).as_ptr(),
-                        );
+                    let items = ITEMS.lock().unwrap();
+                    generation = Some(items.generation);
+                    if !items.entries.is_empty() {
+                        AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
+                    }
+                    for (i, name) in items.entries.iter().enumerate() {
+                        AppendMenuW(menu, MF_STRING, FIRST_PROFILE + i, wide(name).as_ptr());
                     }
                 }
                 AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
@@ -256,7 +336,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             _ => 0,
         };
         if id != 0 {
-            EVENTS.lock().unwrap().push(id);
+            EVENTS.lock().unwrap().push((id, generation));
         }
         0
     }
@@ -282,7 +362,7 @@ impl Tray {
         let thread = std::thread::Builder::new()
             .name("tray".into())
             .spawn(move || {
-                let Some(icon) = Icon::create(&bgra) else {
+                let Some(mut icon) = Icon::create(&bgra) else {
                     return;
                 };
                 if tx.send(icon.0.hWnd as isize).is_err() {
@@ -297,6 +377,18 @@ impl Tray {
                     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                         if msg.message == STOP && msg.hwnd == icon.0.hWnd {
                             break;
+                        }
+                        if msg.message == FAN_STATUS && msg.hwnd == icon.0.hWnd {
+                            let tip = wide(if msg.wParam != 0 {
+                                "Aspa · Check fan speed in Settings"
+                            } else {
+                                "Aspa"
+                            });
+                            icon.0.szTip.fill(0);
+                            icon.0.szTip[..tip.len()].copy_from_slice(&tip);
+                            let mut info = icon.0;
+                            info.uFlags = NIF_TIP;
+                            Shell_NotifyIconW(NIM_MODIFY, &info);
                         }
                         if msg.message == UPDATE_AVAILABLE && msg.hwnd == icon.0.hWnd {
                             let mut info = icon.0;

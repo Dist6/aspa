@@ -1,5 +1,6 @@
 use crate::{model::*, monitor::Monitor, *};
 pub struct App {
+    pub offer_restore: bool,
     pub draft: Option<crate::plans::Plan>,
     pub c: Config,
     pub profile: Profile,
@@ -23,6 +24,7 @@ impl App {
             }
         }
         Self {
+            offer_restore: !demo && !preview && c.last_ms7c56.is_some(),
             c,
             draft: None,
             writable,
@@ -45,6 +47,7 @@ impl App {
         }
     }
     pub fn sync(&mut self, ui: &Aspa) {
+        self.prepare_profiles();
         let c = &self.c;
         self.sync_plan(ui);
         ui.set_active(c.active as i32);
@@ -53,11 +56,6 @@ impl App {
         ui.set_profiles(model(
             c.profiles.iter().map(|p| p.name.as_str().into()).collect(),
         ));
-        windows::profiles(if self.monitor.demo {
-            c.profiles.iter().map(|p| p.name.clone()).collect()
-        } else {
-            vec![]
-        });
         ui.set_interval(c.interval as i32);
         ui.set_history(c.history as i32);
         ui.set_graphs(c.graphs);
@@ -88,7 +86,9 @@ impl App {
             .map(SharedString::from)
             .collect(),
         ));
-        self.monitor.regulate(self.elapsed, &self.profile);
+        if self.monitor.demo {
+            self.monitor.regulate(self.elapsed, &self.profile);
+        }
         self.monitor.draw(ui, c, &self.profile);
     }
     pub fn option(&mut self, ui: &Aspa, i: i32, v: i32) {
@@ -159,7 +159,7 @@ impl App {
                     .row_data(i)
                     .map(|r| r.name.to_string())
                     .unwrap_or_else(|| "the active fan".into());
-                format!("Switch {name} to System first. Review the change, then click Apply.")
+                format!("Set {name} to System before calibrating. Select Review fan, then Apply.")
             } else if v[7..10].contains(&1) {
                 "Waiting for the motherboard to take over. Check fan modes if this continues."
                     .into()
@@ -178,6 +178,12 @@ impl App {
         reason.is_empty()
     }
     pub fn action(&mut self, ui: &Aspa, id: i32, name: &str) {
+        if id == 34 && ui.get_panel() == 22 && self.monitor.recovering() {
+            self.monitor.cancel_recovery(ui);
+            ui.set_panel(0);
+            self.sync(ui);
+            return;
+        }
         if id == 33 && ui.get_panel() == 6 && ui.get_stage() == -2 && !self.monitor.demo {
             let id = ui.get_blocker();
             self.check_calibration(ui);
@@ -198,10 +204,12 @@ impl App {
                     fan.mode = 0;
                 }
             } else if let Some(v) = self.monitor.read_board() {
+                self.monitor.cancel_recovery(ui);
                 self.monitor.sent = [None; 3];
                 for (i, fan) in self.monitor.physical.iter_mut().enumerate() {
                     fan.mode = if v[7 + i] == 2 { -2 } else { 0 };
                 }
+                self.remember_fans(ui);
             }
             ui.set_panel(0);
             self.sync(ui);
@@ -236,6 +244,7 @@ impl App {
                 return;
             }
             self.monitor.calibrating = Some(i);
+            self.offer_restore = false;
             ui.set_result("".into());
             ui.set_stage(0);
             return;
@@ -344,6 +353,10 @@ impl App {
         self.sync(ui)
     }
     pub fn edit(&self, ui: &Aspa, i: i32) {
+        if self.monitor.recovering() && (0..=2).contains(&i) {
+            ui.set_panel(22);
+            return;
+        }
         let f = if self.monitor.demo {
             &self.profile.fans[i as usize]
         } else {
@@ -397,7 +410,8 @@ impl App {
         ui.set_panel(1)
     }
     pub fn apply(&mut self, ui: &Aspa) {
-        if ui.get_planning()
+        if self.monitor.recovering()
+            || ui.get_planning()
             || ui.get_panel() != 1
             || (ui.get_mode() == 1 && !(ui.get_minimum()..=100).contains(&ui.get_speed()))
         {
@@ -438,6 +452,9 @@ impl App {
         f.manual = ui.get_speed().clamp(ui.get_minimum(), 100);
         f.gpu = ui.get_sensor() == 1 && (self.monitor.demo || i != 0);
         f.points = std::array::from_fn(|i| ui.get_points().row_data(i).unwrap());
+        if !self.monitor.demo {
+            self.remember_fans(ui);
+        }
         ui.set_panel(0);
         self.sync(ui)
     }

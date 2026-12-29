@@ -51,7 +51,7 @@ impl Fan {
     }
     pub fn path(&self, floor: i32) -> String {
         use std::fmt::Write;
-        let y = |v: f64| (100. - v) * 150. / (100 - floor).max(1) as f64;
+        let y = |v: f64| (100. - v) * 174. / (100 - floor).max(1) as f64;
         let mut path = format!("M0 {:.3}", y(self.points[0] as f64));
         for i in 0..3 {
             let [_, b, c, d] = self.segment(i);
@@ -164,12 +164,17 @@ impl Saved {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
+    // Only the validated MS-7C56 / NCT6687D layout, in CPU, rear, front order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ms7c56: Option<[Fan; 3]>,
     #[serde(default)]
     pub disable_update_checks: bool,
     #[serde(default)]
     pub saved: Vec<(String, Saved)>,
     #[serde(default)]
     pub banks: [Vec<crate::plans::Plan>; 2],
+    #[serde(default)]
+    pub gaming_seeded: [bool; 2],
     pub profiles: Vec<Profile>,
     pub names: [String; 5],
     #[serde(default)]
@@ -195,7 +200,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             disable_update_checks: false,
+            last_ms7c56: None,
             banks: Default::default(),
+            gaming_seeded: [false; 2],
             saved: vec![],
             profiles: (0..4).map(Profile::preset).collect(),
             aliases: Default::default(),
@@ -256,6 +263,9 @@ impl Config {
             return Ok(Self::default());
         }
         let mut c: Self = read_json(path)?;
+        c.last_ms7c56 = c.last_ms7c56.filter(|fans| {
+            fans.iter().all(Fan::valid) && !fans[0].gpu && fans.iter().any(|f| f.mode > 0)
+        });
         if c.banks
             .iter()
             .enumerate()
@@ -422,6 +432,20 @@ mod tests {
         let mut c = Config::default();
         let path = std::env::temp_dir().join(format!("aspa-test-{}.json", std::process::id()));
         save(&path, &c).unwrap();
+        assert!(Config::load(&path).unwrap().last_ms7c56.is_none());
+        c.last_ms7c56 = Some(std::array::from_fn(|i| Fan {
+            mode: [2, 0, 1][i],
+            manual: [65, 50, 40][i],
+            gpu: false,
+            points: [60, 70, 90, 100],
+            curved: true,
+        }));
+        save(&path, &c).unwrap();
+        assert_eq!(Config::load(&path).unwrap().last_ms7c56, c.last_ms7c56);
+        c.last_ms7c56.as_mut().unwrap()[0].gpu = true;
+        save(&path, &c).unwrap();
+        assert!(Config::load(&path).unwrap().last_ms7c56.is_none());
+        c.last_ms7c56 = None;
         c.saved.push((
             "Night".into(),
             Saved::LegacyLighting {

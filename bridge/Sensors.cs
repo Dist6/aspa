@@ -94,27 +94,33 @@ sealed partial class Board {
     readonly Computer pc=new Computer{IsCpuEnabled=true,IsMotherboardEnabled=true};
 
     readonly bool[] owns=new bool[4];
+    readonly bool[] reportedExternal=new bool[4];
     readonly int[] baseline=new int[4];
     readonly Stopwatch clock=Stopwatch.StartNew();
     readonly Feedback[] feedback={new Feedback(),null,new Feedback(),new Feedback()};
     IHardware chip,cpu;
     const string Prefix="/lpc/nct6687d/0/";
-    ISensor[] chipSensors;
+    static readonly int[] Channels={0,2,3};
+    // Identifiers belong to the current update. Resolve them in a single pass
+    // so each identifier is formatted once, even when all fans are active.
+    void IndexSensors(){
+        foreach(var item in chip.Sensors){
+            switch(item.Identifier.ToString()){
+                case Prefix+"fan/0": if(fans[0]==null)fans[0]=item;break;
+                case Prefix+"fan/2": if(fans[2]==null)fans[2]=item;break;
+                case Prefix+"fan/3": if(fans[3]==null)fans[3]=item;break;
+                case Prefix+"control/0": if(controls[0]==null)controls[0]=item;break;
+                case Prefix+"control/2": if(controls[2]==null)controls[2]=item;break;
+                case Prefix+"control/3": if(controls[3]==null)controls[3]=item;break;
+                case Prefix+"temperature/0": if(boardTemp==null)boardTemp=item;break;
+            }
+        }
+    }
     ISensor Sensor(string kind,int id){
         if(kind=="fan" && fans[id]!=null)return fans[id];
         if(kind=="control" && controls[id]!=null)return controls[id];
         if(kind=="temperature" && boardTemp!=null)return boardTemp;
-        string path=Prefix+kind+"/"+id;
-        if(chipSensors==null)chipSensors=chip.Sensors;
-        ISensor sensor=null;
-        foreach(var item in chipSensors){
-            if(item.Identifier.ToString()==path){sensor=item;break;}
-        }
-        if(sensor==null)throw new InvalidOperationException("Missing sensor "+path);
-        if(kind=="fan")fans[id]=sensor;
-        if(kind=="control")controls[id]=sensor;
-        if(kind=="temperature")boardTemp=sensor;
-        return sensor;
+        throw new InvalidOperationException("Missing sensor "+Prefix+kind+"/"+id);
     }
     int Value(string kind,int id){
         var v=Sensor(kind,id).Value;
@@ -124,43 +130,77 @@ sealed partial class Board {
         var t=cpuTemp==null?null:cpuTemp.Value;
         return t.HasValue&&t>0&&t<130?(int)Math.Round(t.Value):-1;
     }
-    // Read the NCT6687D mode bit through the pinned LHM build under its bus mutex.
-    // Only sensor.Control is used for changes. No direct register writes.
+    // _superIO and FAN_CONTROL_MODE_REG are readonly in the pinned LHM build.
+    // Bind once per board, but lock and read the live mode bit on every check.
+    sealed class ModeReader {
+        readonly ushort[] regs;
+        readonly Func<int,bool> wait;
+        readonly Action release;
+        readonly Func<ushort,byte> read;
+        internal ModeReader(IHardware hardware){
+            const BindingFlags flags=BindingFlags.NonPublic|BindingFlags.Instance;
+            const BindingFlags stat=BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Static;
+            var io=hardware.GetType().GetField("_superIO",flags).GetValue(hardware);
+            var type=io.GetType();
+            if(type.Name!="Nct677X")throw new Exception("Unknown controller");
+            regs=(ushort[])type.GetField("FAN_CONTROL_MODE_REG",flags).GetValue(io);
+            var locks=type.Assembly.GetType("LibreHardwareMonitor.Hardware.Mutexes");
+            wait=(Func<int,bool>)locks.GetMethod("WaitIsaBus",stat).CreateDelegate(typeof(Func<int,bool>));
+            release=(Action)locks.GetMethod("ReleaseIsaBus",stat).CreateDelegate(typeof(Action));
+            read=(Func<ushort,byte>)type.GetMethod("ReadByte",flags).CreateDelegate(typeof(Func<ushort,byte>),io);
+        }
+        internal bool IsManual(int id){
+            if(!wait(100))throw new Exception("ISA bus busy");
+            try{
+                byte mode=read(regs[id]);
+                if(mode==255)throw new Exception("Invalid controller mode");
+                return (mode&(1<<id))!=0;
+            }finally{release();}
+        }
+    }
+    ModeReader modes;
     bool IsManual(int id){
-        const BindingFlags flags=BindingFlags.NonPublic|BindingFlags.Instance;
-        var io=chip.GetType().GetField("_superIO",flags).GetValue(chip);
-        var type=io.GetType();
-        if(type.Name!="Nct677X" || (id!=0&&id!=2&&id!=3))throw new Exception("Unknown controller");
-        var regs=(ushort[])type.GetField("FAN_CONTROL_MODE_REG",flags).GetValue(io);
-        var locks=type.Assembly.GetType("LibreHardwareMonitor.Hardware.Mutexes");
-        const BindingFlags stat=BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Static;
-        var release=locks.GetMethod("ReleaseIsaBus",stat);
-        var read=type.GetMethod("ReadByte",flags);
-        if(!(bool)locks.GetMethod("WaitIsaBus",stat).Invoke(null,new object[]{100}))throw new Exception("ISA bus busy");
-        try{
-            byte mode=(byte)read.Invoke(io,new object[]{regs[id]});
-            if(mode==255)throw new Exception("Invalid controller mode");
-            return (mode&(1<<id))!=0;
-        }finally{release.Invoke(null,null);}
+        if(id!=0&&id!=2&&id!=3)throw new Exception("Unknown controller");
+        if(modes==null)modes=new ModeReader(chip);
+        return modes.IsManual(id);
     }
     // Only cache within a single hardware sample. Never reuse a reading across updates.
     readonly ISensor[] fans=new ISensor[4],controls=new ISensor[4];
     ISensor cpuTemp,boardTemp;
     bool wrote;
     void RefreshChip(){
-        chipSensors=null;
         chip.Update();
         Array.Clear(fans,0,4);
         Array.Clear(controls,0,4);
         boardTemp=null;
+        IndexSensors();
     }
     long chipMs,cpuMs,checksMs;
     void Refresh(){
         long start=clock.ElapsedMilliseconds;
         RefreshChip();
         long afterChip=clock.ElapsedMilliseconds;
-        cpu.Update();
         chipMs=afterChip-start;
+        RefreshCpu();
+    }
+    void RefreshCpu(){
+        long afterChip=clock.ElapsedMilliseconds;
+        // The CPU scan visits multiple cores and can be starved by runnable
+        // work on each one. Keep the boost local to this one blocking call.
+        // Never elevate the process or leave the pipe loop at higher priority.
+        Thread sampler=Thread.CurrentThread;
+        bool boosted=false;
+        try{
+            try{
+                if(sampler.Priority==ThreadPriority.Normal){
+                    sampler.Priority=ThreadPriority.AboveNormal;
+                    boosted=true;
+                }
+            }catch(ThreadStateException){}catch(System.Security.SecurityException){}
+            cpu.Update();
+        }finally{
+            if(boosted)sampler.Priority=ThreadPriority.Normal;
+        }
         cpuMs=clock.ElapsedMilliseconds-afterChip;
         cpuTemp=null;
         foreach(var sensor in cpu.Sensors){
@@ -172,7 +212,7 @@ sealed partial class Board {
         int temperature=Temp(),board=Value("temperature",0);
         if(temperature<=0||board<=0)throw new Exception("Missing CPU temperature");
         if(temperature>=80||board>=80)throw new Exception("Temperature guard: CPU "+temperature+" C, board "+board+" C");
-        foreach(int id in new[]{0,2,3})
+        foreach(int id in Channels)
             if(id!=trial && Value("fan",id)<(owns[id]?250:1))throw new Exception("No RPM on channel "+id);
         long beforeChecks=clock.ElapsedMilliseconds;
         ControllerCheck.EnsureExclusive();
@@ -183,10 +223,37 @@ sealed partial class Board {
     // 0 = firmware, 1 = this session, 2 = manual before Aspa started.
     int Mode(int id) {
         bool manual=IsManual(id);
+        reportedExternal[id]=manual&&!owns[id];
         return !manual ? 0 : owns[id]?1:2;
     }
+    // ASCII decimal on the wire, independent of Windows number formatting.
+    // One separator, sign and up to ten digits per Int32. Reuse the storage
+    // only. Every field is read and formatted again for each report.
+    readonly char[] report=new char[14*12];
+    void Field(ref int cursor,int value){
+        if(cursor!=0)report[cursor++]=' ';
+        if(value<0)report[cursor++]='-';
+        uint magnitude=(uint)Math.Abs((long)value);
+        int start=cursor;
+        do{
+            report[cursor++]=(char)('0'+magnitude%10);
+            magnitude/=10;
+        }while(magnitude!=0);
+        for(int i=start,j=cursor-1;i<j;i++,j--){
+            char tmp=report[i];report[i]=report[j];report[j]=tmp;
+        }
+    }
     string Report(){
-        return String.Join(" ",new[]{Temp(),Value("fan",0),Value("control",0),Value("fan",2),Value("control",2),Value("fan",3),Value("control",3),Mode(0),Mode(2),Mode(3),limits[2],limits[3],phase,lastStable});
+        int cursor=0;
+        Field(ref cursor,Temp());
+        foreach(int id in Channels){
+            Field(ref cursor,Value("fan",id));
+            Field(ref cursor,Value("control",id));
+        }
+        foreach(int id in Channels)Field(ref cursor,Mode(id));
+        Field(ref cursor,limits[2]);Field(ref cursor,limits[3]);
+        Field(ref cursor,phase);Field(ref cursor,lastStable);
+        return new string(report,0,cursor);
     }
     void Restore(int id){
         if(!owns[id])return;
@@ -281,6 +348,8 @@ sealed partial class Board {
             throw new Exception("Invalid control reading on channel "+id);
         if(owns[id] && target>0 && !IsManual(id))
             throw new Exception("Control returned to firmware on channel "+id+". Check other controllers before applying again.");
+        if(!owns[id] && target>0 && !reportedExternal[id] && IsManual(id))
+            throw new Exception("New manual control on channel "+id+". Check other controllers before applying again.");
     }
     void Set(int id,int target){
         if(id!=0&&id!=2&&id!=3) throw new InvalidOperationException();
@@ -339,9 +408,13 @@ sealed partial class Board {
             if(blocked && line!="read")throw new Exception("Control paused after timeout");
             UpdateControl(line);
             blocked=false;
-            // Keep readback after writes/calibration. A steady manual heartbeat
-            // already has a fresh safety sample, so avoid a second full poll.
-            if(wrote)Refresh();
+            // Always read the chip back after a write. The CPU was already
+            // sampled for this request before the safety checks. Only repeat
+            // that expensive scan if the request spans a full polling period.
+            if(wrote){
+                RefreshChip();
+                if(clock.ElapsedMilliseconds-requestStart>=500)RefreshCpu();
+            }
             reply=Report();
         }catch(Exception e){
             long elapsed=clock.ElapsedMilliseconds-requestStart;
